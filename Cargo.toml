@@ -1,6 +1,6 @@
 [package]
 name = "asf"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Find a past coding-agent session by name, or by anything said inside it"
 repository = "https://github.com/wassname/asf"
