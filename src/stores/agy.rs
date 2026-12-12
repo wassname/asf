@@ -85,7 +85,7 @@ pub fn has_steps(path: &str) -> Result<bool, String> {
 fn load(path: &str, filter: &str) -> Result<(Row, Vec<Record>), String> {
     let sql = format!(
         "SELECT -1 AS idx, 0 AS kind, 0 AS format,
-        hex((SELECT data FROM trajectory_metadata_blob WHERE id = 'main')) AS payload
+        hex(data) AS payload FROM trajectory_metadata_blob WHERE id = 'main' AND data IS NOT NULL
         UNION ALL SELECT idx, step_type, step_format, hex(step_payload) FROM steps
         WHERE {filter} ORDER BY idx;"
     );

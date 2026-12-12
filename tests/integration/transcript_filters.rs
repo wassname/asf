@@ -182,6 +182,10 @@ fn antigravity_reads_native_sqlite_and_keeps_step_numbers() {
     let empty = home.run(&["-r", path]);
     assert!(stdout(&empty).is_empty());
     assert!(String::from_utf8_lossy(&empty.stderr).contains("no saved steps"));
+    stdout(&Command::new("sqlite3").arg(path).arg("DELETE FROM trajectory_metadata_blob").output().unwrap());
+    let incomplete = home.run(&["-r", path, "--jsonl"]);
+    assert!(!incomplete.status.success());
+    assert!(String::from_utf8_lossy(&incomplete.stderr).contains("missing trajectory metadata row"));
 }
 
 #[test]
