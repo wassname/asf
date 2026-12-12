@@ -4,8 +4,10 @@ use crate::record::{Show, UUID, clean, is_junk, window};
 use crate::sessions::{Row, home, mtime};
 use crate::transcript::{Message, Source};
 use jiff::Timestamp;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 
 pub const CLI: &str = ".gemini/antigravity-cli/conversations";
 pub const IDE: &str = ".gemini/antigravity/conversations";
@@ -47,14 +49,7 @@ struct Record {
     payload: String,
 }
 
-fn load(path: &str, filter: &str) -> Result<(Row, Vec<Record>), String> {
-    // The first result is trajectory metadata; subsequent results are chat steps in source order.
-    let sql = format!(
-        "SELECT -1 AS idx, 0 AS kind, 0 AS format,
-        hex((SELECT data FROM trajectory_metadata_blob WHERE id = 'main')) AS payload
-        UNION ALL SELECT idx, step_type, step_format, hex(step_payload) FROM steps
-        WHERE {filter} ORDER BY idx;"
-    );
+fn query<T: serde::de::DeserializeOwned>(path: &Path, sql: &str) -> Result<Vec<T>, String> {
     let out = Command::new("sqlite3")
         .args([
             "-init",
@@ -64,19 +59,37 @@ fn load(path: &str, filter: &str) -> Result<(Row, Vec<Record>), String> {
             "-cmd",
             ".timeout 1000",
             "-json",
-            path,
-            &sql,
         ])
+        .arg(path)
+        .arg(sql)
         .output()
-        .map_err(|err| format!("{path}: Antigravity needs sqlite3: {err}"))?;
+        .map_err(|err| format!("{}: Antigravity needs sqlite3: {err}", path.display()))?;
     if !out.status.success() {
         return Err(format!(
-            "{path}: {}",
+            "{}: {}",
+            path.display(),
             String::from_utf8_lossy(&out.stderr).trim()
         ));
     }
-    let mut records: Vec<Record> = serde_json::from_slice(&out.stdout)
-        .map_err(|err| format!("{path}: invalid SQLite output: {err}"))?;
+    if out.stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|err| format!("{}: invalid SQLite output: {err}", path.display()))
+}
+
+pub fn has_steps(path: &str) -> Result<bool, String> {
+    Ok(!query::<serde_json::Value>(Path::new(path), "SELECT 1 FROM steps LIMIT 1")?.is_empty())
+}
+
+fn load(path: &str, filter: &str) -> Result<(Row, Vec<Record>), String> {
+    let sql = format!(
+        "SELECT -1 AS idx, 0 AS kind, 0 AS format,
+        hex((SELECT data FROM trajectory_metadata_blob WHERE id = 'main')) AS payload
+        UNION ALL SELECT idx, step_type, step_format, hex(step_payload) FROM steps
+        WHERE {filter} ORDER BY idx;"
+    );
+    let mut records: Vec<Record> = query(Path::new(path), &sql)?;
     if records.first().is_none_or(|record| record.idx != -1) {
         return Err(format!("{path}: missing trajectory metadata row"));
     }
@@ -95,6 +108,7 @@ fn load(path: &str, filter: &str) -> Result<(Row, Vec<Record>), String> {
         path: path.into(),
         hit: path.into(),
         agent: "agy".into(),
+        title: saved_title(Path::new(path)).cloned().unwrap_or_default(),
         cwd,
         mtime: modified(path),
         sub: !metadata.text(5).is_empty(),
@@ -122,6 +136,43 @@ fn file_uri(value: &[u8]) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+fn saved_title(path: &Path) -> Option<&'static String> {
+    static CLI_TITLES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    static IDE_TITLES: OnceLock<HashMap<String, String>> = OnceLock::new();
+    let root = path.parent()?.parent()?;
+    let cache = if root.ends_with("antigravity-cli") {
+        &CLI_TITLES
+    } else {
+        &IDE_TITLES
+    };
+    cache
+        .get_or_init(|| {
+            let db = root.join("conversation_summaries.db");
+            if !db.exists() {
+                return HashMap::new();
+            }
+            #[derive(serde::Deserialize)]
+            struct Title {
+                conversation_id: String,
+                title: String,
+            }
+            match query::<Title>(
+                &db,
+                "SELECT conversation_id, title FROM conversation_summaries WHERE trim(title) != ''",
+            ) {
+                Ok(rows) => rows
+                    .into_iter()
+                    .map(|r| (r.conversation_id, r.title))
+                    .collect(),
+                Err(err) => {
+                    eprintln!("asf: cannot read saved titles: {err}");
+                    HashMap::new()
+                }
+            }
+        })
+        .get(id(path)?)
+}
+
 pub fn session_metadata(path: &str) -> Result<Row, String> {
     load(path, "0").map(|(row, _)| row)
 }
@@ -135,12 +186,13 @@ pub fn conversation(path: &str, at: u64, show: Show) -> Result<(Row, Vec<Message
 }
 
 fn collect(path: &str, at: u64, show: Show, opening: bool) -> Result<(Row, Vec<Message>), String> {
+    let kinds = if show.tools { "(14,15,132)" } else { "(14,15)" };
     let filter = if opening {
         "step_type = 14".into()
     } else if at > 0 {
-        format!("step_type IN (14,15) AND idx = {}", at - 1)
+        format!("step_type IN {kinds} AND idx = {}", at - 1)
     } else {
-        "step_type IN (14,15)".into()
+        format!("step_type IN {kinds}")
     };
     let (mut row, records) = load(path, &filter)?;
     let mut messages = Vec::new();
@@ -151,7 +203,9 @@ fn collect(path: &str, at: u64, show: Show, opening: bool) -> Result<(Row, Vec<M
         let Some(message) = message else { continue };
         if message.role == "user" && row.opening.is_empty() {
             row.opening = clean(&message.text, 110);
-            row.title = row.opening.clone();
+            if row.title.is_empty() {
+                row.title = row.opening.clone();
+            }
             row.line = message.number();
             if opening {
                 break;
@@ -226,12 +280,25 @@ impl Record {
         let (key, role) = match self.kind {
             14 => (19, "user"),
             15 => (20, "assistant"),
+            132 => (140, "tool"),
             _ => unreachable!(),
         };
-        let turn = Proto::parse(step.last_bytes(key).ok_or("chat payload is missing")?)?;
+        let turn = Proto::parse(step.last_bytes(key).ok_or("step payload is missing")?)?;
         let mut text;
         let record_id;
-        if role == "user" {
+        if role == "tool" {
+            let output = Proto::parse(turn.last_bytes(2).unwrap_or_default())?;
+            text = output.text(1).to_owned();
+            if text.trim().is_empty() {
+                let display = Proto::parse(output.last_bytes(3).unwrap_or_default())?;
+                text = format!(
+                    "[tool step without text output] {} {}",
+                    display.text(5),
+                    display.text(6)
+                );
+            }
+            record_id = None;
+        } else if role == "user" {
             let input = [2, 1]
                 .into_iter()
                 .map(|key| turn.text(key))
@@ -253,11 +320,7 @@ impl Record {
             if show.tools {
                 for call in turn.bytes(7) {
                     let call = Proto::parse(call)?;
-                    text.push_str(&format!(
-                        "\n- `{}` {}",
-                        call.text(2),
-                        clean(call.text(3), 200)
-                    ));
+                    text.push_str(&format!("\n- `{}` {}", call.text(2), call.text(3)));
                 }
             }
         }

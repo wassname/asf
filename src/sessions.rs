@@ -1284,10 +1284,8 @@ pub fn preview(path: &str, at: u64) -> Result<String, String> {
     let matched = if at == 0 {
         String::new()
     } else if agent == "agy" {
-        messages
-            .iter()
-            .find(|message| message.number() == at)
-            .map_or_else(String::new, crate::transcript::Message::markdown)
+        let (_, hit) = agy::conversation(path, at, Show { tools: true, think: false })?;
+        hit.first().map_or_else(String::new, crate::transcript::Message::markdown)
     } else {
         crate::transcript::read(
             path,

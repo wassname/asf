@@ -64,7 +64,7 @@ Examples:
 -n limits matches; put the session name in the query.
 
 Name search matches cached IDs, names, working directories, paths, and opening messages.
-Results are newest-first, limited by -n or an exact name (literal queries only).
+Results are newest-first, limited by -n. Sessions can share an exact name.
 Read/preview/resume selects the newest match. Queries ignore case; --re uses a regex.
 Metadata updates automatically; JSONL appends are read from the saved offset.
 The first indexing run can be slow: use asf --refresh before searching.
@@ -428,6 +428,17 @@ fn one(args: &Args, path: &str) -> ! {
         sessions::resume_for_path(path)
     };
     if out.trim().is_empty() {
+        if args.read.is_some() && sessions::agent_of(path) == "agy" {
+            if args.role.is_none() && args.since.is_none() && args.until.is_none() && at == 0 {
+                match agy::has_steps(path) {
+                    Ok(false) => eprintln!("asf: empty Agy conversation (no saved steps): {path}"),
+                    Ok(true) if !args.tools => eprintln!("asf: no visible chat; use --tools to include Agy activity: {path}"),
+                    Ok(true) => eprintln!("asf: no visible messages for these export options: {path}"),
+                    Err(error) => { eprintln!("asf: {error}"); std::process::exit(1); }
+                }
+            }
+            std::process::exit(0);
+        }
         if args.jsonl {
             std::process::exit(0);
         }
@@ -579,7 +590,6 @@ fn main() {
         return;
     }
     let mut name_search_stopped = false;
-    let mut exact_name = false;
     let mut rows = if args.content && !query.is_empty() {
         let checked = RefCell::new(HashMap::new());
         let in_cwd = args.cwd.as_deref().map(|cwd| {
@@ -610,8 +620,6 @@ fn main() {
             std::process::exit(1);
         }
         let limit = if wants_one { 1 } else { args.limit };
-        let exact_pattern = regex::Regex::new(&format!(r"(?i)\A{}\z", regex::escape(&query)))
-            .expect("escaped query");
         let mut rows = Vec::new();
         if limit > 0 {
             sessions::stream_names(
@@ -624,10 +632,8 @@ fn main() {
                     if !matches_cwd(&row, args.cwd.as_deref()) {
                         return true;
                     }
-                    exact_name =
-                        !args.regex && !query.is_empty() && exact_pattern.is_match(&row.title);
                     rows.push(row);
-                    name_search_stopped = rows.len() >= limit || exact_name;
+                    name_search_stopped = rows.len() >= limit;
                     !name_search_stopped
                 },
             );
@@ -704,13 +710,8 @@ fn main() {
         sessions::hydrate(&mut rows, &query);
         println!("{}", table(&rows, args.content));
         if name_search_stopped {
-            let reason = if exact_name {
-                "an exact name"
-            } else {
-                "--limit"
-            };
             println!(
-                "\nshowing the newest {} matches (search stopped at {reason})",
+                "\nshowing the newest {} matches (search stopped at --limit)",
                 rows.len()
             );
         } else {

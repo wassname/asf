@@ -65,7 +65,7 @@ fn names_are_cached_recent_first_and_refreshed_after_renaming() {
     );
 
     assert_eq!(
-        run(&home, &["recent name", "--paths"]).trim(),
+        run(&home, &["recent name", "--paths", "-n", "1"]).trim(),
         recent.to_str().unwrap()
     );
     let cache: serde_json::Value =

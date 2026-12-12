@@ -127,6 +127,18 @@ fn antigravity_reads_native_sqlite_and_keeps_step_numbers() {
         stdout(&home.run(&["-a", "agy", "--paths", "rust changes"])).trim(),
         path
     );
+    stdout(&Command::new("sqlite3").arg(home.0.join(".gemini/antigravity-cli/conversation_summaries.db"))
+        .arg(format!("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT); INSERT INTO conversation_summaries VALUES ('{ID}', 'Saved Project Name');"))
+        .output().unwrap());
+    assert_eq!(stdout(&home.run(&["-a", "agy", "--paths", "Saved Project Name"])).trim(), path);
+    assert_eq!(stdout(&home.run(&["-a", "agy", "--paths", "rust changes"])).trim(), path);
+    assert!(stdout(&home.run(&["-p", path])).contains("Saved Project Name"));
+    let tool = records(&home.run(&["-r", path, "--jsonl", "--role", "tool"]));
+    assert_eq!(tool.len(), 1);
+    assert_eq!(tool[0]["text"], "tool finding");
+    assert_eq!(tool[0]["source"]["index"], 2);
+    assert!(stdout(&home.run(&["-p", path, "--line", "2"])).contains("tool finding"));
+    assert_eq!(stdout(&home.run(&["-a", "agy", "--paths", "-c", "tool finding"])).trim(), path);
     let all = stdout(&home.run(&["-a", "agy", "--paths", "--sub"]));
     assert!(all.lines().any(|line| line == child_path.to_str().unwrap()));
     assert_eq!(
@@ -161,6 +173,15 @@ fn antigravity_reads_native_sqlite_and_keeps_step_numbers() {
         resume.trim().ends_with(&format!("agy --conversation {ID}")),
         "{resume}"
     );
+    stdout(&Command::new("sqlite3").arg(path).arg("DELETE FROM steps WHERE step_type != 132").output().unwrap());
+    let empty = home.run(&["-r", path]);
+    assert!(stdout(&empty).is_empty());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("--tools"));
+    assert!(stdout(&home.run(&["-r", path, "--tools"])).contains("## tool #2"));
+    stdout(&Command::new("sqlite3").arg(path).arg("DELETE FROM steps").output().unwrap());
+    let empty = home.run(&["-r", path]);
+    assert!(stdout(&empty).is_empty());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("no saved steps"));
 }
 
 #[test]
@@ -429,7 +450,7 @@ fn jsonl_preserves_distinct_records_even_when_text_is_repeated_or_shortened() {
 }
 
 #[test]
-fn cwd_filtering_happens_before_limits_exact_name_stops_and_newest_selection() {
+fn duplicate_names_are_listed_and_cwd_filters_before_limits_and_selection() {
     let home = Home::new();
     let wanted = home.0.join("wanted");
     let elsewhere = home.0.join("wanted-other");
@@ -451,6 +472,9 @@ fn cwd_filtering_happens_before_limits_exact_name_stops_and_newest_selection() {
         elsewhere.to_str().unwrap(),
         &[user("b", None, "shared topic")],
     );
+    let duplicates = stdout(&home.run(&["--paths", "shared topic"]));
+    assert_eq!(duplicates.lines().count(), 2, "{duplicates}");
+    assert_eq!(duplicates.lines().last(), old.to_str());
     for flags in [vec![], vec!["-c"], vec!["--stream-rows"]] {
         let args = [
             vec![

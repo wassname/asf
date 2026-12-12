@@ -13,6 +13,8 @@ asf --cwd . -c 'staging directory' --paths    # find sessions by transcript text
 
 Start with name search: it matches cached metadata. Add `-c` when the words are in the conversation. `--cwd` matches the exact recorded directory, not its subdirectories, and limits which transcripts `-c` scans. `-c` returns sessions, not individual messages, and includes assistant and tool text. Raise the default limit of 20 sessions with `-n`.
 
+For Antigravity, `asf -a agy 'saved title'` searches the native title and opening prompt. Add `--sub` for child sessions. A default read shows chat only; `asf -r SESSION --tools` includes tool calls and results, and `--role tool` selects the results. A session with no visible chat can still have tool activity. <!-- Pi/OpenAI -->
+
 For individual matches, use `grep`. The terminal shows a Markdown list labeled `Match` and `Context`. With `-B` or `-A`, it prints full messages instead of excerpts. Piped output remains one excerpt per line with its `path:record`. `--role` filters hits, not context. Use `--re` for a regex or repeat `--cwd` to search multiple directories.
 
 ```sh
