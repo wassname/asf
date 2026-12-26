@@ -174,6 +174,11 @@ struct Args {
 enum Command {
     /// Show matching messages and their source locations.
     Grep(grep::Args),
+    /// Print one saved title per exact ID or path, blank if unnamed. Prefix IDs with e.g. agy: for direct lookup.
+    Title {
+        #[arg(required = true)]
+        sessions: Vec<String>,
+    },
 }
 
 fn parse_time(value: &str) -> Result<jiff::Timestamp, String> {
@@ -452,8 +457,16 @@ fn one(args: &Args, path: &str) -> ! {
 fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) }; // let `| head` close the pipe quietly
     let args = Args::parse();
-    if let Some(Command::Grep(args)) = args.command {
-        std::process::exit(grep::run(args));
+    match args.command {
+        Some(Command::Grep(args)) => std::process::exit(grep::run(args)),
+        Some(Command::Title { sessions }) => {
+            for session in sessions {
+                let title = sessions::saved_title(&session, args.agent.as_deref());
+                println!("{}", title.unwrap_or_default());
+            }
+            return;
+        }
+        None => {}
     }
     if args
         .since

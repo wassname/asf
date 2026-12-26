@@ -96,6 +96,16 @@ fn user(id: &str, time: Option<&str>, text: &str) -> Value {
 const ID: &str = "01a10007-446e-7029-9d46-254776d94b86";
 
 #[test]
+fn title_never_displays_the_opening_prompt_or_another_agents_name() {
+    let home = Home::new();
+    let path = home.pi(ID, ID, "/tmp", &[user("u", None, "private prompt")]);
+    let key = path.to_str().unwrap();
+    assert_eq!(stdout(&home.run(&["title", key])), "\n");
+    home.pi(ID, ID, "/tmp", &[json!({"type":"session_info","name":"task\nname"})]);
+    assert_eq!(stdout(&home.run(&["title", &format!("claude:{key}"), key])), "\ntask name\n");
+}
+
+#[test]
 fn antigravity_reads_native_sqlite_and_keeps_step_numbers() {
     let home = Home::new();
     let build = |relative: String| {
@@ -112,6 +122,7 @@ fn antigravity_reads_native_sqlite_and_keeps_step_numbers() {
         path
     };
     let path = build(format!(".gemini/antigravity-cli/conversations/{ID}.db"));
+    assert_eq!(stdout(&home.run(&["title", &format!("agy:{ID}")])), "\n");
     let child = "01a10007-446e-7029-9d46-254776d94b87";
     let child_path = build(format!(".gemini/antigravity/conversations/{child}.db"));
     stdout(
@@ -133,6 +144,10 @@ fn antigravity_reads_native_sqlite_and_keeps_step_numbers() {
     assert_eq!(stdout(&home.run(&["-a", "agy", "--paths", "Saved Project Name"])).trim(), path);
     assert_eq!(stdout(&home.run(&["-a", "agy", "--paths", "rust changes"])).trim(), path);
     assert!(stdout(&home.run(&["-p", path])).contains("Saved Project Name"));
+    assert_eq!(
+        stdout(&home.run(&["title", &format!("agy:{ID}"), &format!("agy:{child}"), path, ID])),
+        "Saved Project Name\n\nSaved Project Name\nSaved Project Name\n"
+    );
     let tool = records(&home.run(&["-r", path, "--jsonl", "--role", "tool"]));
     assert_eq!(tool.len(), 1);
     assert_eq!(tool[0]["text"], "tool finding");

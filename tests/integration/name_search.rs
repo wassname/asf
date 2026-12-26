@@ -96,6 +96,10 @@ fn names_are_cached_recent_first_and_refreshed_after_renaming() {
     .unwrap();
     let renamed = run(&home, &["renamed in middle", "-n", "1"]);
     assert!(renamed.contains("renamed in middle"), "{renamed}");
+    assert_eq!(
+        run(&home, &["title", recent.to_str().unwrap(), "pi:01a10007"]),
+        "renamed in middle\n\n"
+    );
     assert_eq!(run(&home, &["recent name"]), "nothing matched\n");
     assert_eq!(run(&home, &["renamed in middle", "-n", "1"]), renamed);
 
@@ -171,6 +175,13 @@ fn names_are_cached_recent_first_and_refreshed_after_renaming() {
     assert!(run(&home, &["indexed name", "-a", "codex"]).contains("indexed name"));
     std::fs::write(&index, index_record("indexed rename")).unwrap();
     assert!(run(&home, &["indexed rename", "-a", "codex"]).contains("indexed rename"));
+    assert_eq!(
+        run(
+            &home,
+            &["title", "codex:01a10007-446e-7029-9d46-254776d94b88"]
+        ),
+        "indexed rename\n"
+    );
     assert_eq!(
         run(&home, &["indexed name", "-a", "codex"]),
         "nothing matched\n"

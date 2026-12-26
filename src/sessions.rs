@@ -660,9 +660,14 @@ fn typed_names(rows: &mut [Row]) {
             row.title = id.to_string();
         }
     }
-    if !rows.iter().any(|r| r.agent == "codex") {
-        return;
+    for row in rows.iter_mut().filter(|r| r.agent == "codex") {
+        if let Some(name) = codex_title(&session_id(&row.path, "codex")) {
+            row.title = name;
+        }
     }
+}
+
+fn codex_title(id: &str) -> Option<String> {
     static NAMES: std::sync::LazyLock<HashMap<String, String>> = std::sync::LazyLock::new(|| {
         std::fs::read_to_string(home().join(".codex/session_index.jsonl"))
             .unwrap_or_default()
@@ -672,10 +677,63 @@ fn typed_names(rows: &mut [Row]) {
             .filter(|(id, name)| !id.is_empty() && !name.is_empty())
             .collect()
     });
-    let names = &*NAMES;
-    for row in rows.iter_mut().filter(|r| r.agent == "codex") {
-        if let Some(name) = names.get(&session_id(&row.path, "codex")) {
-            row.title = clean(name, 110);
+    NAMES.get(id).map(|name| clean(name, 110))
+}
+
+/// Display only saved names: unlike search, never use a prompt or partial ID. -- PI/OpenAI
+pub fn saved_title(session: &str, agent: Option<&str>) -> Option<String> {
+    let (agent, key) = session
+        .split_once(':')
+        .filter(|(a, _)| SOURCES.iter().any(|(s, _)| s == a))
+        .map_or((agent, session), |(a, key)| (Some(a), key));
+    if key.contains('/') {
+        let path = std::path::absolute(key).ok()?;
+        let key = path.to_str()?;
+        let kind = agent_of(key);
+        let parent = std::path::Component::ParentDir;
+        if agent.is_some_and(|a| a != kind) || path.components().any(|c| c == parent) {
+            return None;
+        }
+        return match kind.as_str() {
+            "agy" => agy::saved_title(&path).map(|s| clean(s, 110)),
+            "hermes" => crate::stores::db_title("hermes", key.split_once('#')?.1),
+            "codex" => codex_title(&session_id(key, "codex")),
+            "pi" | "claude" | "opencode" if path.is_file() => {
+                let row = indexed_row(key)?;
+                (row.title != row.opening).then_some(row.title)
+            }
+            _ => None,
+        };
+    }
+    // Database-backed agents don't need transcript discovery or message decoding.
+    if key.is_empty() || (agent.is_none() && !looks_like_id(key)) {
+        return None;
+    }
+    let agy_path = store("agy").join(format!("{key}.db"));
+    let agent = agent.or_else(|| {
+        if key.starts_with("ses_") {
+            Some("opencode")
+        } else if key.contains('_') {
+            Some("hermes")
+        } else if agy_path.is_file() {
+            Some("agy")
+        } else if codex_title(key).is_some() {
+            Some("codex")
+        } else {
+            None
+        }
+    });
+    match agent {
+        Some("agy") => agy::saved_title(&agy_path).map(|s| clean(s, 110)),
+        Some("codex") => codex_title(key),
+        Some(a @ ("hermes" | "opencode")) => crate::stores::db_title(a, key),
+        _ => {
+            let paths = resolve_id(key, agent, true);
+            let [hit] = paths.as_slice() else { return None };
+            if session_id(hit, &agent_of(hit)) != key {
+                return None;
+            }
+            saved_title(hit, agent)
         }
     }
 }

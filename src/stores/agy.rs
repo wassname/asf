@@ -1,12 +1,12 @@
 //! Native Antigravity SQLite conversations, decoded read-only. -- PI/OpenAI
 
+use super::query;
 use crate::record::{Show, UUID, clean, is_junk, window};
 use crate::sessions::{Row, home, mtime};
 use crate::transcript::{Message, Source};
 use jiff::Timestamp;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 pub const CLI: &str = ".gemini/antigravity-cli/conversations";
@@ -47,35 +47,6 @@ struct Record {
     kind: u8,
     format: u64,
     payload: String,
-}
-
-fn query<T: serde::de::DeserializeOwned>(path: &Path, sql: &str) -> Result<Vec<T>, String> {
-    let out = Command::new("sqlite3")
-        .args([
-            "-init",
-            "/dev/null",
-            "-readonly",
-            "-batch",
-            "-cmd",
-            ".timeout 1000",
-            "-json",
-        ])
-        .arg(path)
-        .arg(sql)
-        .output()
-        .map_err(|err| format!("{}: Antigravity needs sqlite3: {err}", path.display()))?;
-    if !out.status.success() {
-        return Err(format!(
-            "{}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    if out.stdout.is_empty() {
-        return Ok(Vec::new());
-    }
-    serde_json::from_slice(&out.stdout)
-        .map_err(|err| format!("{}: invalid SQLite output: {err}", path.display()))
 }
 
 pub fn has_steps(path: &str) -> Result<bool, String> {
@@ -136,7 +107,7 @@ fn file_uri(value: &[u8]) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
-fn saved_title(path: &Path) -> Option<&'static String> {
+pub fn saved_title(path: &Path) -> Option<&'static String> {
     static CLI_TITLES: OnceLock<HashMap<String, String>> = OnceLock::new();
     static IDE_TITLES: OnceLock<HashMap<String, String>> = OnceLock::new();
     let root = path.parent()?.parent()?;
