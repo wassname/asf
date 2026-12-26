@@ -8,7 +8,6 @@ use crate::sessions::{Row, home};
 use crate::transcript::{Message, Source, unix_seconds};
 use serde_json::Value;
 use std::path::PathBuf;
-use std::process::Command;
 
 static WARNED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
@@ -35,25 +34,10 @@ fn query(sql: &str) -> Vec<Value> {
     if !db().exists() {
         return Vec::new();
     }
-    // mode=ro reads the write-ahead log too; immutable=1 skips it and loses the newest rows
-    let uri = format!("file:{}?mode=ro", db().display());
-    // one query per call, and a listing calls this three times, so say it once
-    let once = |said: String| std::sync::OnceLock::get_or_init(&WARNED, || eprintln!("{said}"));
-    let out = match Command::new("sqlite3").args(["-json", &uri, sql]).output() {
-        Ok(out) => out,
-        Err(err) => {
-            once(format!("asf: hermes needs the sqlite3 command: {err}"));
-            return Vec::new();
-        }
-    };
-    if !out.status.success() {
-        once(format!(
-            "asf: hermes: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-        return Vec::new();
-    }
-    serde_json::from_slice(&out.stdout).unwrap_or_default()
+    super::query(&db(), sql).unwrap_or_else(|err| {
+        WARNED.get_or_init(|| eprintln!("asf: hermes: {err}"));
+        Vec::new()
+    })
 }
 
 fn text(row: &Value, key: &str) -> String {
