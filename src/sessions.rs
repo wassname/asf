@@ -259,24 +259,6 @@ pub fn resolve_id(query: &str, agent: Option<&str>, sub: bool) -> Vec<String> {
             }
         }
     }
-    if !matches.iter().any(|(id, _)| id == query)
-        && (sub || !matches.is_empty() || query.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
-    {
-        for path in pi_paths {
-            let id = session_id(&path, "pi");
-            if id.starts_with(query) && (sub || UUID.find(&id).is_some()) {
-                matches.push((id, path));
-            }
-        }
-    }
-    if agent.is_none_or(|a| a == "hermes") {
-        matches.extend(
-            hermes::sessions()
-                .into_iter()
-                .filter(|row| (sub || !row.sub) && hermes::id_of(&row.path).starts_with(query))
-                .map(|row| (hermes::id_of(&row.path), row.path)),
-        );
-    }
     if agent.is_none_or(|a| a == "agy") {
         matches.extend(agy::paths().into_iter().filter_map(|path| {
             let id = agy::id(&path)?;
@@ -286,6 +268,24 @@ pub fn resolve_id(query: &str, agent: Option<&str>, sub: bool) -> Vec<String> {
             let row = index.refresh(&path, "agy").into_iter().next()?;
             (sub || !row.sub).then_some((row.id, row.path))
         }));
+    }
+    if agent.is_none_or(|a| a == "hermes") {
+        matches.extend(
+            hermes::sessions()
+                .into_iter()
+                .filter(|row| (sub || !row.sub) && hermes::id_of(&row.path).starts_with(query))
+                .map(|row| (hermes::id_of(&row.path), row.path)),
+        );
+    }
+    if !matches.iter().any(|(id, _)| id == query)
+        && (sub || !matches.is_empty() || query.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-'))
+    {
+        for path in pi_paths {
+            let id = session_id(&path, "pi");
+            if id.starts_with(query) && (sub || UUID.find(&id).is_some()) {
+                matches.push((id, path));
+            }
+        }
     }
     let exact = matches.iter().any(|(id, _)| id == query);
     let mut paths: Vec<String> = matches

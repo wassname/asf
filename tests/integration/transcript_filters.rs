@@ -180,6 +180,18 @@ fn antigravity_reads_native_sqlite_and_keeps_step_numbers() {
     assert_eq!(rows[1]["text"], "found the duplicate entry");
     assert_eq!(rows[1]["cwd"], "/tmp/asf project");
     assert_eq!(rows[1]["source"]["record_id"], "fixture-response");
+    // Antigravity brain transcript.jsonl path resolves transparently to conversations/<uuid>.db.
+    let brain_log = home
+        .0
+        .join(format!(".gemini/antigravity-cli/brain/{ID}/.system_generated/logs/transcript.jsonl"));
+    fs::create_dir_all(brain_log.parent().unwrap()).unwrap();
+    fs::write(&brain_log, "{\"type\":\"USER_INPUT\",\"content\":\"placeholder\"}\n").unwrap();
+    let brain_rows = records(&home.run(&["-r", brain_log.to_str().unwrap(), "--jsonl"]));
+    assert_eq!(brain_rows.len(), 2);
+    assert_eq!(brain_rows[1]["text"], "found the duplicate entry");
+    // Exact UUID resolution without -a agy resolves cleanly too.
+    let id_rows = records(&home.run(&["-r", ID, "--jsonl"]));
+    assert_eq!(id_rows.len(), 2);
     let extra = stdout(&home.run(&["-r", path, "--line", "3", "--tools", "--think"]));
     assert!(extra.contains("private reasoning") && extra.contains("`read_file`"));
     assert!(stdout(&home.run(&["-p", path, "--line", "3"])).contains("## assistant #3"));

@@ -384,11 +384,17 @@ fn stream_rows(
 /// Whichever of --read/--preview/--resume was asked for, against one transcript.
 fn one(args: &Args, path: &str) -> ! {
     let absolute;
+    let mapped;
     let path = if sessions::agent_of(path) == "hermes" && path.contains('#') {
         path
     } else {
         absolute = std::path::absolute(path).expect("cannot resolve session path");
-        absolute.to_str().expect("session path is not UTF-8")
+        if let Some(db) = agy::db_for_brain_log(&absolute) {
+            mapped = db;
+            mapped.to_str().expect("session path is not UTF-8")
+        } else {
+            absolute.to_str().expect("session path is not UTF-8")
+        }
     };
     let session = sessions::session_of(path);
     let at = if session == path { args.line } else { 0 };

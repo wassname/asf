@@ -17,6 +17,33 @@ pub fn id(path: &Path) -> Option<&str> {
     (id.len() == 36 && UUID.is_match(id)).then_some(id)
 }
 
+/// Map `<root>/brain/<uuid>/.system_generated/logs/transcript[_full].jsonl` to `<root>/conversations/<uuid>.db`.
+pub fn db_for_brain_log(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    if name != "transcript.jsonl" && name != "transcript_full.jsonl" {
+        return None;
+    }
+    let logs = path.parent()?;
+    if logs.file_name()?.to_str()? != "logs" {
+        return None;
+    }
+    let sys = logs.parent()?;
+    if sys.file_name()?.to_str()? != ".system_generated" {
+        return None;
+    }
+    let conv = sys.parent()?;
+    let uuid = conv.file_name()?.to_str()?;
+    if uuid.len() != 36 || !UUID.is_match(uuid) {
+        return None;
+    }
+    let brain = conv.parent()?;
+    if brain.file_name()?.to_str()? != "brain" {
+        return None;
+    }
+    let db = brain.parent()?.join("conversations").join(format!("{uuid}.db"));
+    db.is_file().then_some(db)
+}
+
 pub fn paths() -> Vec<PathBuf> {
     [CLI, IDE]
         .into_iter()
