@@ -232,12 +232,16 @@ pub struct MetadataIndex {
     changed: bool,
 }
 
+pub fn cache_dir() -> PathBuf {
+    std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| crate::sessions::home().join(".cache"))
+        .join("asf")
+}
+
 impl MetadataIndex {
     pub fn load() -> Self {
-        let root = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| crate::sessions::home().join(".cache"))
-            .join("asf/metadata-v2");
+        let root = cache_dir().join("metadata-v2");
         let entries = match std::fs::read(root.join("index.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)
                 .expect("invalid asf metadata index; remove the cache to rebuild it"),
@@ -367,7 +371,7 @@ impl MetadataIndex {
     }
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

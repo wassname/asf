@@ -3,12 +3,14 @@
 use crate::metadata::MetadataIndex;
 use crate::record::*;
 use crate::scan::{self, Hits, JSONISH, Scan};
-use crate::{agy, hermes};
+use crate::{agy, hermes, saved};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::{Instant, SystemTime};
 
 /// Session stores; name metadata is read by name_sessions. -- PI/OpenAI
 pub const SOURCES: [(&str, &str); 8] = [
@@ -204,6 +206,23 @@ pub fn resolve_id(query: &str, agent: Option<&str>, sub: bool) -> Vec<String> {
     let cached = index.exact_id(query, agent, sub);
     if !cached.is_empty() {
         return cached;
+    }
+    if let Some((mut rows, since)) = saved::load() {
+        let known = rows.iter().map(|row| row.path.clone()).collect();
+        rows.retain(|row| (sub || !row.sub) && agent.is_none_or(|agent| row.agent == agent));
+        rows.retain(|row| row.id.starts_with(query));
+        if !rows.iter().any(|row| row.id == query) {
+            new_sessions(agent, sub, &known, since, |row| {
+                if row.id.starts_with(query) {
+                    rows.push(row);
+                }
+                true
+            });
+        }
+        let exact = rows.iter().any(|row| row.id == query);
+        rows.retain(|row| !exact || row.id == query);
+        rows.retain(|row| row.path.contains('#') || Path::new(&row.path).exists());
+        return rows.into_iter().map(|row| row.path).collect();
     }
     let mut matches: Vec<(String, String)> = Vec::new();
     let mut pi_paths = Vec::new();
@@ -665,6 +684,11 @@ fn typed_names(rows: &mut [Row]) {
             row.title = name;
         }
     }
+    for row in rows.iter_mut().filter(|r| r.agent == "agy") {
+        if let Some(name) = agy::saved_title(Path::new(&row.path)) {
+            row.title = name.clone();
+        }
+    }
 }
 
 fn codex_title(id: &str) -> Option<String> {
@@ -758,32 +782,43 @@ pub fn indexed_row(path: &str) -> Option<Row> {
     rows.into_iter().next()
 }
 
+/// Each directory an agent keeps sessions in, and how many levels of it to read.
+fn store_roots(agent: &str, sub: bool) -> Vec<(PathBuf, usize)> {
+    let root = store(agent);
+    match agent {
+        "agy" => vec![(home().join(agy::CLI), 1), (home().join(agy::IDE), 1)],
+        "opencode" => vec![(root.join("session"), 2)],
+        "codex" => vec![(root, 4)],
+        "gemini" => vec![(root, 3)],
+        "claude" if sub => vec![(root, 4)],
+        _ => vec![(root, 2)],
+    }
+}
+
+fn is_session_file(agent: &str, path: &Path) -> bool {
+    if agent == "agy" {
+        return agy::id(path).is_some();
+    }
+    let extension = path.extension().unwrap_or_default();
+    match agent {
+        "pi" | "claude" => extension == "jsonl",
+        "copilot" => path.ends_with("events.jsonl"),
+        "opencode" => {
+            extension == "json"
+                && path.file_stem().unwrap_or_default().to_string_lossy().starts_with("ses_")
+        }
+        _ => extension == "json" || extension == "jsonl",
+    }
+}
+
 fn session_files(agent: &str, sub: bool) -> Vec<PathBuf> {
     if agent == "agy" {
         return agy::paths();
     }
-    let mut root = store(agent);
-    if agent == "opencode" {
-        root.push("session");
-    }
-    let depth = match agent {
-        "codex" => 4,
-        "gemini" => 3,
-        "claude" if sub => 4,
-        _ => 2,
-    };
-    scan::session_files(&root, depth)
+    store_roots(agent, sub)
         .into_iter()
-        .filter(|path| match agent {
-            "pi" | "claude" => path.extension().is_some_and(|ext| ext == "jsonl"),
-            "copilot" => path.ends_with("events.jsonl"),
-            "opencode" => path
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .starts_with("ses_"),
-            _ => true,
-        })
+        .flat_map(|(root, depth)| scan::session_files(&root, depth))
+        .filter(|path| is_session_file(agent, path))
         .collect()
 }
 
@@ -817,6 +852,152 @@ pub fn store_summary(agent: &str, sub: bool) -> String {
     summary
 }
 
+/// Fill in what the metadata index does not hold.
+fn finished(mut rows: Vec<Row>, changed: f64) -> Vec<Row> {
+    typed_names(&mut rows);
+    for row in &mut rows {
+        row.mtime = changed;
+        if row.agent == "gemini" && row.cwd.is_empty() {
+            let parts: Vec<_> = Path::new(&row.path).components().collect();
+            if parts.len() >= 3 {
+                row.cwd = parts[parts.len() - 3].as_os_str().to_string_lossy().to_string();
+            }
+        }
+        if row.id.is_empty() {
+            row.id = session_id(&row.path, &row.agent);
+        }
+    }
+    rows
+}
+
+fn name_pattern(query: &str, regex: bool) -> Option<regex::Regex> {
+    (!query.is_empty()).then(|| {
+        let wanted = if regex { query.into() } else { regex::escape(query) };
+        regex::RegexBuilder::new(&wanted)
+            .case_insensitive(true)
+            .build()
+            .expect("bad query")
+    })
+}
+
+fn name_matches(row: &Row, pattern: Option<&regex::Regex>) -> bool {
+    pattern.is_none_or(|pattern| {
+        [&row.id, &row.title, &row.cwd, &row.opening, &row.path]
+            .into_iter()
+            .any(|field| pattern.is_match(field))
+    })
+}
+
+/// Sessions the saved list lacks. Adding a file changes its directory's time, so only the
+/// directories changed since the list was made are read, newest first.
+fn new_sessions(
+    agent: Option<&str>,
+    sub: bool,
+    known: &HashSet<String>,
+    since: SystemTime,
+    mut send: impl FnMut(Row) -> bool,
+) {
+    let mut directories = Vec::new();
+    for (source, _) in SOURCES {
+        if source != "hermes" && agent.is_none_or(|a| a == source) {
+            for (root, depth) in store_roots(source, sub) {
+                let mut changed = Vec::new();
+                scan::changed_directories(&root, depth, since, &mut changed);
+                directories.extend(changed.into_iter().map(|(time, path)| (time, source, path)));
+            }
+        }
+    }
+    directories.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut cache = MetadataIndex::load();
+    for (_, source, directory) in directories {
+        let modified = if source == "agy" { agy::modified } else { mtime };
+        let mut files: Vec<_> = scan::directory_files(&directory)
+            .into_iter()
+            .filter(|path| is_session_file(source, path))
+            .filter(|path| !known.contains(path.to_string_lossy().as_ref()))
+            .map(|path| (modified(&path.to_string_lossy()), path))
+            .collect();
+        files.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (changed, path) in files {
+            for row in finished(cache.refresh(&path, source), changed) {
+                if (sub || !row.sub) && !send(row) {
+                    return;
+                }
+            }
+        }
+    }
+    if agent.is_none_or(|a| a == "hermes") {
+        for row in hermes::sessions() {
+            if (sub || !row.sub) && !known.contains(&row.path) && !send(row) {
+                return;
+            }
+        }
+    }
+}
+
+/// Newest matches first: the saved list, plus sessions made since. Returns when that list was
+/// made, or None after a full scan. `follow` keeps sending new sessions as they are found.
+pub fn quick_names(
+    query: &str,
+    regex: bool,
+    agent: Option<&str>,
+    sub: bool,
+    follow: bool,
+    mut keep: impl FnMut(&Row) -> bool,
+    mut send: impl FnMut(Row) -> bool,
+) -> Option<SystemTime> {
+    let Some((mut rows, since)) = saved::load() else {
+        if std::env::var_os("ASF_FRESH").is_none() {
+            eprintln!("asf: first run, scanning every session store");
+            saved::refresh_in_background();
+        }
+        stream_names(query, regex, agent, sub, &AtomicBool::new(false), |row| {
+            !keep(&row) || send(row)
+        });
+        return None;
+    };
+    if since.elapsed().unwrap_or_default().as_secs() >= 10 {
+        saved::refresh_in_background();
+    }
+
+    let known = rows.iter().map(|row| row.path.clone()).collect();
+    let (sender, receiver) = mpsc::channel();
+    let source = agent.map(str::to_owned);
+    // not joined: a listing may finish first, and the process exit ends this
+    std::thread::spawn(move || {
+        new_sessions(source.as_deref(), sub, &known, since, |row| {
+            sender.send(row).is_ok()
+        });
+    });
+
+    let pattern = name_pattern(query, regex);
+    rows.retain(|row| (sub || !row.sub) && agent.is_none_or(|agent| row.agent == agent));
+    typed_names(&mut rows);
+    let mut wanted = |row: &Row| name_matches(row, pattern.as_ref()) && keep(row);
+    rows.retain(&mut wanted);
+    let deadline = Instant::now() + saved::WAIT;
+    while let Ok(row) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        if wanted(&row) {
+            rows.push(row);
+        }
+    }
+    rows.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
+    let nothing_yet = rows.is_empty();
+    for row in rows {
+        if !send(row) {
+            return Some(since);
+        }
+    }
+    if follow || nothing_yet {
+        for row in receiver {
+            if wanted(&row) && !send(row) {
+                break;
+            }
+        }
+    }
+    Some(since)
+}
+
 pub fn stream_names(
     query: &str,
     regex: bool,
@@ -830,13 +1011,16 @@ pub fn stream_names(
         Hermes(Row),
     }
     let mut cache = MetadataIndex::load();
-    let pattern = (!query.is_empty()).then(|| {
-        let wanted = if regex { query.into() } else { regex::escape(query) };
-        regex::RegexBuilder::new(&wanted)
-            .case_insensitive(true)
-            .build()
-            .expect("bad query")
-    });
+    let pattern = name_pattern(query, regex);
+    // each agy session is its own SQLite file, so reuse the saved row until that file changes
+    let known: HashMap<String, Row> = saved::load()
+        .filter(|_| agent.is_none_or(|a| a == "agy"))
+        .map_or_else(HashMap::new, |(rows, _)| {
+            rows.into_iter()
+                .filter(|row| row.agent == "agy")
+                .map(|row| (row.path.clone(), row))
+                .collect()
+        });
     let mut files: Vec<(f64, Candidate)> = SOURCES
         .iter()
         .filter(|(source, _)| *source != "hermes" && agent.is_none_or(|a| a == *source))
@@ -866,33 +1050,18 @@ pub fn stream_names(
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let mut rows = match candidate {
-            Candidate::File(source, path) => cache.refresh(&path, &source),
+        let rows = match candidate {
+            Candidate::File(source, path) => match known.get(path.to_string_lossy().as_ref()) {
+                Some(row) if (row.mtime - changed).abs() < 1e-3 => vec![row.clone()],
+                _ => cache.refresh(&path, &source),
+            },
             Candidate::Hermes(row) => vec![row],
         };
-        typed_names(&mut rows);
-        for mut row in rows {
-            row.mtime = changed;
-            if row.agent == "gemini" && row.cwd.is_empty() {
-                let parts: Vec<_> = Path::new(&row.path).components().collect();
-                if parts.len() >= 3 {
-                    row.cwd = parts[parts.len() - 3]
-                        .as_os_str()
-                        .to_string_lossy()
-                        .to_string();
-                }
-            }
+        for row in finished(rows, changed) {
             if !sub && row.sub {
                 continue;
             }
-            if row.id.is_empty() {
-                row.id = session_id(&row.path, &row.agent);
-            }
-            if pattern.as_ref().is_none_or(|pattern| {
-                [&row.id, &row.title, &row.cwd, &row.opening, &row.path]
-                    .into_iter()
-                    .any(|field| pattern.is_match(field))
-            }) && !send(row) {
+            if name_matches(&row, pattern.as_ref()) && !send(row) {
                 return;
             }
         }

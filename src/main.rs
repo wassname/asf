@@ -1,6 +1,7 @@
 //! asf: find a past coding-agent session by its name, or by anything said inside it.
 //!
-//!     asf                      the newest sessions
+//!     asf                      pick a session in a terminal; print help when piped
+//!     asf -n 20                the newest sessions
 //!     asf steer                sessions whose NAME matches (default)
 //!     asf -c "staging dir"     sessions whose TRANSCRIPT matches, assistant text included
 //!     asf -i steer             pick one in skim; enter prints the resume command
@@ -12,20 +13,20 @@ mod grep;
 mod metadata;
 mod pick;
 mod record;
+mod saved;
 mod scan;
 mod sessions;
 mod stores;
 mod transcript;
 
-use clap::{Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum};
 use sessions::{Row, SOURCES};
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{BufReader, BufWriter, Cursor, Write};
+use std::io::{BufReader, BufWriter, Cursor, IsTerminal, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use stores::{agy, hermes};
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -52,6 +53,8 @@ impl Role {
     args_conflicts_with_subcommands = true,
     after_help = "\
 Examples:
+  asf                        pick a session (in a terminal; prints this help when piped)
+  asf -n 20                  list the newest sessions
   asf lucid                  list sessions whose name, project or first message says lucid
   asf -c \"staging dir\"       list sessions matching transcript text
   asf grep --cwd . -B1 -A1 \"staging dir\"   show matching messages and their neighbors
@@ -66,8 +69,9 @@ Examples:
 Name search matches cached IDs, names, working directories, paths, and opening messages.
 Results are newest-first, limited by -n. Sessions can share an exact name.
 Read/preview/resume selects the newest match. Queries ignore case; --re uses a regex.
-Metadata updates automatically; JSONL appends are read from the saved offset.
-The first indexing run can be slow: use asf --refresh before searching.
+Name search uses a saved list plus any new sessions, and refreshes that list in the background,
+so a rename in Pi or Claude can take one search to appear. --fresh scans every store now.
+The first run has no list and must scan.
 Content search, -c, still scans full transcripts, including assistant and tool messages.
 
 A name is whichever the agent kept: the one you typed (claude /rename, a codex thread name,
@@ -95,7 +99,7 @@ The picker prints its own keys. README.md and RESEARCH_JOURNAL.md have the rest.
 struct Args {
     #[command(subcommand)]
     command: Option<Command>,
-    /// words to look for. Empty lists the newest sessions.
+    /// words to look for. With only flags, e.g. -n 20, lists the newest sessions.
     query: Vec<String>,
     /// search the whole transcript, not the name
     #[arg(short, long)]
@@ -103,6 +107,11 @@ struct Args {
     /// refresh all session metadata without searching
     #[arg(long)]
     refresh: bool,
+    #[arg(long, hide = true, requires = "refresh")]
+    background: bool,
+    /// scan every session store now instead of using the saved list
+    #[arg(long)]
+    fresh: bool,
     /// treat the query as a regular expression, not a phrase
     #[arg(long = "re")]
     regex: bool,
@@ -206,6 +215,18 @@ fn matches_directory(recorded: &str, cwd: &Path) -> bool {
 
 fn matches_cwd(row: &Row, cwd: Option<&Path>) -> bool {
     cwd.is_none_or(|cwd| matches_directory(&row.cwd, cwd))
+}
+
+/// matches_cwd, resolving each recorded directory once.
+fn in_directory(cwd: Option<&Path>) -> impl FnMut(&Row) -> bool {
+    let mut checked: HashMap<String, bool> = HashMap::new();
+    move |row| {
+        cwd.is_none_or(|cwd| {
+            *checked
+                .entry(row.cwd.clone())
+                .or_insert_with(|| matches_directory(&row.cwd, cwd))
+        })
+    }
 }
 
 fn path_matches_cwd(path: &str, cwd: Option<&Path>) -> bool {
@@ -365,15 +386,11 @@ fn stream_rows(
     agent: Option<&str>,
     sub: bool,
     cwd: Option<&Path>,
-    stop: &AtomicBool,
     output: impl Write,
 ) {
     let mut writer = BufWriter::new(output);
     let mut count = 0;
-    sessions::stream_names(query, regex, agent, sub, stop, |row| {
-        if !matches_cwd(&row, cwd) {
-            return true;
-        }
+    sessions::quick_names(query, regex, agent, sub, true, in_directory(cwd), |row| {
         count += 1;
         count <= pick::ROWS
             && writeln!(writer, "{}", rows_tsv(&[row])).is_ok()
@@ -457,7 +474,16 @@ fn one(args: &Args, path: &str) -> ! {
 
 fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) }; // let `| head` close the pipe quietly
-    let args = Args::parse();
+    let mut args = Args::parse();
+    if std::env::args_os().len() == 1 {
+        // skim would hang an agent or a pipe, so only a person at a terminal gets the picker
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            args.pick = true;
+        } else {
+            Args::command().print_help().expect("cannot print help");
+            return;
+        }
+    }
     match args.command {
         Some(Command::Grep(args)) => std::process::exit(grep::run(args)),
         Some(Command::Title { sessions }) => {
@@ -468,6 +494,10 @@ fn main() {
             return;
         }
         None => {}
+    }
+    if args.fresh {
+        // the picker reruns asf, so its children need this too
+        unsafe { std::env::set_var("ASF_FRESH", "1") };
     }
     if args
         .since
@@ -485,20 +515,23 @@ fn main() {
     }
 
     if args.refresh {
-        let mut count = 0;
-        sessions::stream_names(
-            "",
-            false,
-            args.agent.as_deref(),
-            args.sub,
-            &AtomicBool::new(false),
-            |row| {
-                if matches_cwd(&row, args.cwd.as_deref()) {
-                    count += 1;
-                }
-                true
-            },
-        );
+        let lock = saved::lock();
+        if args.background && lock.is_none() {
+            return;
+        }
+        let began = std::time::SystemTime::now();
+        let mut rows = Vec::new();
+        sessions::stream_names("", false, None, true, &AtomicBool::new(false), |row| {
+            rows.push(row);
+            true
+        });
+        saved::save(&rows, began).expect("cannot save asf session list");
+        let count = rows
+            .iter()
+            .filter(|row| args.sub || !row.sub)
+            .filter(|row| args.agent.as_ref().is_none_or(|agent| &row.agent == agent))
+            .filter(|row| matches_cwd(row, args.cwd.as_deref()))
+            .count();
         println!("Refreshed metadata for {count} sessions.");
         return;
     }
@@ -567,14 +600,11 @@ fn main() {
                 args.agent.as_deref(),
                 args.sub,
                 args.cwd.as_deref(),
-                &AtomicBool::new(false),
                 std::io::stdout().lock(),
             );
             return;
         }
         let (reader, writer) = UnixStream::pair().expect("cannot open picker stream");
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
         let worker_query = query.clone();
         let worker_agent = args.agent.clone();
         let sub = args.sub;
@@ -587,7 +617,6 @@ fn main() {
                 worker_agent.as_deref(),
                 sub,
                 cwd.as_deref(),
-                &worker_stop,
                 writer,
             );
         });
@@ -600,7 +629,6 @@ fn main() {
             false,
             args.sub,
         );
-        stop.store(true, Ordering::Relaxed);
         return;
     }
     let mut name_search_stopped = false;
@@ -636,21 +664,27 @@ fn main() {
         let limit = if wants_one { 1 } else { args.limit };
         let mut rows = Vec::new();
         if limit > 0 {
-            sessions::stream_names(
+            let since = sessions::quick_names(
                 &query,
                 args.regex,
                 args.agent.as_deref(),
                 args.sub,
-                &AtomicBool::new(false),
+                false,
+                in_directory(args.cwd.as_deref()),
                 |row| {
-                    if !matches_cwd(&row, args.cwd.as_deref()) {
-                        return true;
-                    }
                     rows.push(row);
                     name_search_stopped = rows.len() >= limit;
                     !name_search_stopped
                 },
             );
+            if let Some(age) = since.and_then(|since| since.elapsed().ok())
+                && (age.as_secs() >= 60 || rows.is_empty())
+            {
+                eprintln!(
+                    "asf: searched the list from {}s ago plus new sessions, and is refreshing it; --fresh scans everything now",
+                    age.as_secs()
+                );
+            }
         }
         rows
     };

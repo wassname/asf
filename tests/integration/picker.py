@@ -23,7 +23,7 @@ def verify(tmp):
     native = home / ".gemini/antigravity-cli/conversations" / f"{ID}.db"
     native.parent.mkdir(parents=True)
 
-    env = {"HOME": str(home), "XDG_CACHE_HOME": str(tmp / "cache"), "TZ": "UTC"}
+    env = {"HOME": str(home), "XDG_CACHE_HOME": str(tmp / "cache"), "TZ": "UTC", "ASF_FRESH": "1"}
     tmux_cmd = ["tmux", "-S", str(tmp / "sock")]
 
     def tmux(*args):

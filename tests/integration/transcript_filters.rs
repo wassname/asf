@@ -56,6 +56,7 @@ fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_asf"))
         .args(args)
         .env("HOME", home)
+        .env("ASF_FRESH", "1")
         .env(
             "XDG_CACHE_HOME",
             std::env::temp_dir().join(format!(
@@ -553,6 +554,7 @@ fn duplicate_names_are_listed_and_cwd_filters_before_limits_and_selection() {
         .args(["--cwd", "./wanted/../wanted", "--paths", "-n", "1"])
         .current_dir(&home.0)
         .env("HOME", &home.0)
+        .env("ASF_FRESH", "1")
         .env("XDG_CACHE_HOME", home.0.join("cache"))
         .output()
         .unwrap();

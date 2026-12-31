@@ -7,6 +7,7 @@ use ignore::WalkBuilder;
 use ignore::overrides::{Override, OverrideBuilder};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 use std::sync::Mutex;
 
 pub struct Hit {
@@ -175,6 +176,37 @@ pub fn session_files(root: &Path, depth: usize) -> Vec<PathBuf> {
         }
     }
     files
+}
+
+pub fn directory_files(directory: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(directory).into_iter().flatten().flatten();
+    entries
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Directories at most `depth` levels deep that gained or lost an entry since then.
+pub fn changed_directories(
+    directory: &Path,
+    depth: usize,
+    since: SystemTime,
+    found: &mut Vec<(SystemTime, PathBuf)>,
+) {
+    let Ok(time) = directory.metadata().and_then(|meta| meta.modified()) else {
+        return;
+    };
+    // file times can be a clock tick behind the time the list was made
+    if time + Duration::from_secs(1) >= since {
+        found.push((time, directory.to_path_buf()));
+    }
+    if depth > 1 {
+        for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                changed_directories(&entry.path(), depth - 1, since, found);
+            }
+        }
+    }
 }
 
 pub fn files_under(root: &Path, prefix: &str) -> Vec<PathBuf> {

@@ -9,6 +9,7 @@ fn run(home: &Path, args: &[&str]) -> String {
     let output = Command::new(env!("CARGO_BIN_EXE_asf"))
         .args(args)
         .env("HOME", home)
+        .env("ASF_FRESH", "1")
         .env("XDG_CACHE_HOME", home.join("cache"))
         .output()
         .unwrap();
@@ -204,5 +205,39 @@ fn names_are_cached_recent_first_and_refreshed_after_renaming() {
         run(&home, &["previous name", "-a", "claude"]),
         "nothing matched\n"
     );
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+/// New sessions join the saved list without a rescan, newest first.
+#[test]
+fn the_saved_list_gains_new_sessions_without_a_full_scan() {
+    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let home = std::env::temp_dir().join(format!("asf-saved-list-{unique}"));
+    let asf = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_asf"))
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", home.join("cache"))
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let write = |project: &str, id: &str, name: &str| {
+        let path = home.join(format!(".pi/agent/sessions/{project}/2026_{id}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":\"/tmp\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"start\"}}}}\n{{\"type\":\"session_info\",\"name\":\"{name}\"}}\n")).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let old = write("one", "01a10007-446e-7029-9d46-254776d94b86", "first");
+    assert!(asf(&["--refresh"]).contains("1 sessions"));
+    let new = write("two", "02b10007-446e-7029-9d46-254776d94b87", "second");
+    assert_eq!(asf(&["--paths"]), format!("{new}\n{old}\n"));
+    assert_eq!(asf(&["--paths", "second"]), format!("{new}\n"));
+    assert!(asf(&["-u", "02b10007"]).contains("02b10007-446e"));
+    assert_eq!(asf(&["missing"]), "nothing matched\n");
+    assert_eq!(asf(&["--stream-rows"]).lines().count(), 2);
+    // an existing session's new name waits for the refresh, unless --fresh
+    write("one", "01a10007-446e-7029-9d46-254776d94b86", "renamed");
+    assert_eq!(asf(&["--fresh", "--paths", "renamed"]), format!("{old}\n"));
     std::fs::remove_dir_all(home).unwrap();
 }

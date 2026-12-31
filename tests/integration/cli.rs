@@ -18,6 +18,7 @@ fn run(home: &str, args: &[&str]) -> Output {
     let out = Command::new(env!("CARGO_BIN_EXE_asf"))
         .args(args)
         .env("HOME", home)
+        .env("ASF_FRESH", "1")
         .env("XDG_CACHE_HOME", cache)
         .output()
         .unwrap();
@@ -38,6 +39,13 @@ fn asf(args: &[&str]) -> String {
 
 fn path_of(agent: &str) -> String {
     asf(&["--paths", "-a", agent, "-n", "1"]).trim().to_string()
+}
+
+#[test]
+fn bare_asf_prints_help_when_piped() {
+    let out = asf(&[]);
+    assert!(out.contains("Usage: asf"), "{out}");
+    assert!(!out.contains("| when "), "{out}");
 }
 
 #[test]
