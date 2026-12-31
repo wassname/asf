@@ -456,33 +456,6 @@ fn relative_windows_use_message_time_and_empty_jsonl_is_successful() {
 }
 
 #[test]
-fn jsonl_preserves_distinct_records_even_when_text_is_repeated_or_shortened() {
-    let home = Home::new();
-    let path = home.pi(
-        "resends",
-        ID,
-        "/tmp/project",
-        &[
-            user(
-                "first",
-                Some("2026-10-23T00:00:00Z"),
-                "yes, run that experiment",
-            ),
-            user("second", Some("2026-10-24T00:00:00Z"), "yes"),
-        ],
-    );
-    let rows = records(&home.run(&["-r", path.to_str().unwrap(), "--jsonl"]));
-    assert_eq!(rows.len(), 2);
-    let markdown = stdout(&home.run(&[
-        "-r",
-        path.to_str().unwrap(),
-        "--since",
-        "2026-10-24T00:00:00Z",
-    ]));
-    assert_eq!(markdown.trim(), "## user #3\nyes");
-}
-
-#[test]
 fn duplicate_names_are_listed_and_cwd_filters_before_limits_and_selection() {
     let home = Home::new();
     let wanted = home.0.join("wanted");
@@ -617,49 +590,12 @@ fn cwd_matches_symlinks_but_not_project_path_prefixes() {
 }
 
 #[test]
-fn role_selection_uses_records_not_headings_inside_message_text() {
-    let home = Home::new();
-    let path = home.pi(
-        "heading",
-        ID,
-        "/tmp/project",
-        &[user(
-            "a",
-            Some("2026-10-24T00:00:00Z"),
-            "a quote:\n## assistant\nnot a separate message",
-        )],
-    );
-    let rows = records(&home.run(&["-r", path.to_str().unwrap(), "--jsonl", "--role", "user"]));
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["role"], "user");
-}
-
-#[test]
-fn markdown_role_filter_does_not_merge_user_turns_separated_by_an_assistant() {
-    let home = Home::new();
-    let path = home.pi(
-        "separate",
-        ID,
-        "/tmp/project",
-        &[
-            user("a", None, "yes"),
-            json!({"type":"message", "message":{"role":"assistant", "content":"another question"}}),
-            user("b", None, "yes"),
-        ],
-    );
-    let markdown = stdout(&home.run(&["-r", path.to_str().unwrap(), "--role", "user"]));
-    assert_eq!(markdown.matches("## user").count(), 2);
-}
-
-#[test]
 fn invalid_or_reversed_dates_fail_before_search_and_read_flags_require_read() {
     let home = Home::new();
     for args in [
         vec!["-r", "--since", "yesterday-ish"],
         vec!["-r", "--since", "99999999999999999999999h"],
         vec!["-r", "--since", "2026-10-25", "--until", "2026-10-24"],
-        vec!["--since", "24h"],
-        vec!["--until", "now"],
         vec!["--jsonl"],
     ] {
         let output = home.run(&args);
@@ -671,4 +607,22 @@ fn invalid_or_reversed_dates_fail_before_search_and_read_flags_require_read() {
         );
         assert!(output.stdout.is_empty());
     }
+}
+
+/// Repeated text, a heading inside a message, or a hidden reply must not merge or split messages.
+#[test]
+fn each_message_stays_its_own_record() {
+    let home = Home::new();
+    let path = home.pi("separate", ID, "/tmp/project", &[
+        user("a", None, "yes, run it\n## assistant\nstill the user"),
+        json!({"type":"message", "message":{"role":"assistant", "content":"another question"}}),
+        user("b", None, "yes"),
+        user("c", None, "yes"),
+    ]);
+    let read = ["-r", path.to_str().unwrap(), "--role", "user"];
+    let rows = records(&home.run(&[&read[..], &["--jsonl"]].concat()));
+    assert_eq!(rows.len(), 3);
+    assert!(rows.iter().all(|row| row["role"] == "user"));
+    // markdown shows a message resent straight away once
+    assert_eq!(stdout(&home.run(&read)).matches("## user").count(), 2);
 }

@@ -19,7 +19,7 @@ mod sessions;
 mod stores;
 mod transcript;
 
-use clap::{CommandFactory, Parser, ValueEnum};
+use clap::{Parser, ValueEnum};
 use sessions::{Row, SOURCES};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -46,24 +46,28 @@ impl Role {
     }
 }
 
-#[derive(Parser)]
-#[command(
-    name = "asf",
-    about = "Find a past coding-agent session by name, or by anything said inside it",
-    args_conflicts_with_subcommands = true,
-    after_help = "\
-Examples:
-  asf                        pick a session (in a terminal; prints this help when piped)
-  asf -n 20                  list the newest sessions
-  asf lucid                  list sessions whose name, project or first message says lucid
-  asf -c \"staging dir\"       list sessions matching transcript text
-  asf grep --cwd . -B1 -A1 \"staging dir\"   show matching messages and their neighbors
-  asf lucid -r --tail 40     read the newest match as markdown, last 40 messages
-  asf -r 019ffeb2            read by session id, a prefix is enough
-  asf -r <file.jsonl>        read by transcript path
-  asf -p lucid               one-screen preview of the newest match
-  asf -u lucid               print the command that reopens it, and so its id
+const EXAMPLES: &str = "\
+Find a session:
+  asf                        pick one (in a terminal; prints these examples when piped)
+  asf -n 20                  the newest sessions
+  asf --since 24h            sessions active in the last day; also 7d or 2026-12-25
+  asf --cwd .                sessions from this directory
+  asf lucid                  sessions whose name, project or first message says lucid
+  asf -c \"staging dir\"       sessions whose transcript says it (slower)
 
+Read one, by name, id, id prefix or transcript path:
+  asf -r lucid --tail 40     the newest match as markdown, last 40 messages
+  asf -r 019ffeb2 --role user    user messages only, including those before compaction
+  asf -p lucid               one-screen preview
+  asf -u lucid               the command that reopens it
+
+Search or dump messages across sessions:
+  asf grep --cwd . --role user -B1 -A1 \"staging dir\"    matching messages and their neighbors
+  asf --cwd . --paths -n 999 | xargs -d '\\n' -I{} asf -r {} --role user --jsonl
+                             every user message from this directory, as JSONL for jq
+";
+
+const NOTES: &str = "\
 -n limits matches; put the session name in the query.
 
 Name search matches cached IDs, names, working directories, paths, and opening messages.
@@ -94,7 +98,14 @@ agent shows. `asf -u lucid` says `codex resume 019ffeb2-9c72-7ad0`, so `asf -r 0
 `asf -p 019ffeb2` reads that same session back. A transcript path works too, and so does nothing
 at all, which takes the newest session the query matched: `asf lucid -r`.
 
-The picker prints its own keys. README.md and RESEARCH_JOURNAL.md have the rest."
+The picker prints its own keys. README.md and RESEARCH_JOURNAL.md have the rest.";
+
+#[derive(Parser)]
+#[command(
+    name = "asf",
+    about = "Find a past coding-agent session by name, or by anything said inside it",
+    args_conflicts_with_subcommands = true,
+    after_help = format!("{EXAMPLES}\n{NOTES}")
 )]
 struct Args {
     #[command(subcommand)]
@@ -150,11 +161,11 @@ struct Args {
     /// with --read, emit normalized messages as JSONL for jq or other tools
     #[arg(long, requires = "read")]
     jsonl: bool,
-    /// with --read, messages at or after this time (RFC3339, local date, or 24h)
-    #[arg(long, requires = "read", value_parser = parse_time)]
+    /// sessions last active at or after this time (24h, 7d, a local date, or RFC3339); with --read, its messages
+    #[arg(long, value_parser = parse_time)]
     since: Option<jiff::Timestamp>,
-    /// with --read, messages at or before this time (RFC3339, local date, or 24h)
-    #[arg(long, requires = "read", value_parser = parse_time)]
+    /// sessions last active at or before this time; with --read, its messages
+    #[arg(long, value_parser = parse_time)]
     until: Option<jiff::Timestamp>,
     /// only sessions from this exact directory; relative paths resolve from here
     #[arg(long, value_parser = normalize_path)]
@@ -246,7 +257,22 @@ fn picker_filters(args: &Args) -> String {
             cwd.to_string_lossy().replace('\'', "'\\''")
         ));
     }
+    for (flag, time) in [("since", args.since), ("until", args.until)] {
+        if let Some(time) = time {
+            filters.push_str(&format!(" --{flag} {time}"));
+        }
+    }
     filters
+}
+
+/// --since and --until pick sessions, except with --read, where they pick messages.
+fn in_window(args: &Args) -> impl Fn(&Row) -> bool + use<> {
+    let seconds = |time: Option<jiff::Timestamp>| {
+        time.filter(|_| args.read.is_none())
+            .map(|time| time.as_millisecond() as f64 / 1e3)
+    };
+    let (since, until) = (seconds(args.since), seconds(args.until));
+    move |row| since.is_none_or(|t| row.mtime >= t) && until.is_none_or(|t| row.mtime <= t)
 }
 
 fn project(row: &Row) -> String {
@@ -385,12 +411,12 @@ fn stream_rows(
     regex: bool,
     agent: Option<&str>,
     sub: bool,
-    cwd: Option<&Path>,
+    mut keep: impl FnMut(&Row) -> bool,
     output: impl Write,
 ) {
     let mut writer = BufWriter::new(output);
     let mut count = 0;
-    sessions::quick_names(query, regex, agent, sub, true, in_directory(cwd), |row| {
+    sessions::quick_names(query, regex, agent, sub, true, &mut keep, |row| {
         count += 1;
         count <= pick::ROWS
             && writeln!(writer, "{}", rows_tsv(&[row])).is_ok()
@@ -480,7 +506,7 @@ fn main() {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             args.pick = true;
         } else {
-            Args::command().print_help().expect("cannot print help");
+            println!("asf: find and read past coding-agent sessions\n\n{EXAMPLES}\nasf --help lists every flag.");
             return;
         }
     }
@@ -593,13 +619,15 @@ fn main() {
             eprintln!("asf: bad pattern {query:?}: {err}");
             std::process::exit(1);
         }
+        let in_time = in_window(&args);
         if args.stream_rows {
+            let mut in_cwd = in_directory(args.cwd.as_deref());
             stream_rows(
                 &query,
                 args.regex,
                 args.agent.as_deref(),
                 args.sub,
-                args.cwd.as_deref(),
+                |row| in_time(row) && in_cwd(row),
                 std::io::stdout().lock(),
             );
             return;
@@ -611,12 +639,13 @@ fn main() {
         let regex = args.regex;
         let cwd = args.cwd.clone();
         std::thread::spawn(move || {
+            let mut in_cwd = in_directory(cwd.as_deref());
             stream_rows(
                 &worker_query,
                 regex,
                 worker_agent.as_deref(),
                 sub,
-                cwd.as_deref(),
+                |row| in_time(row) && in_cwd(row),
                 writer,
             );
         });
@@ -664,13 +693,15 @@ fn main() {
         let limit = if wants_one { 1 } else { args.limit };
         let mut rows = Vec::new();
         if limit > 0 {
+            let in_time = in_window(&args);
+            let mut in_cwd = in_directory(args.cwd.as_deref());
             let since = sessions::quick_names(
                 &query,
                 args.regex,
                 args.agent.as_deref(),
                 args.sub,
                 false,
-                in_directory(args.cwd.as_deref()),
+                |row| in_time(row) && in_cwd(row),
                 |row| {
                     rows.push(row);
                     name_search_stopped = rows.len() >= limit;
@@ -701,6 +732,7 @@ fn main() {
         }
         rows.retain(|r| !r.sub);
     }
+    rows.retain(in_window(&args));
     rows.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
 
     let total = rows.len();

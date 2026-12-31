@@ -208,10 +208,12 @@ fn names_are_cached_recent_first_and_refreshed_after_renaming() {
     std::fs::remove_dir_all(home).unwrap();
 }
 
-/// New sessions join the saved list without a rescan, newest first.
+/// Name search must stay fast on a store of thousands of sessions. A timing would pass on a small
+/// idle disk, so this checks what is read: new and recent sessions are, old ones are not.
 #[test]
-fn the_saved_list_gains_new_sessions_without_a_full_scan() {
-    let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+fn the_saved_list_is_updated_without_rereading_old_sessions() {
+    let now = SystemTime::now();
+    let unique = now.duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let home = std::env::temp_dir().join(format!("asf-saved-list-{unique}"));
     let asf = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_asf"))
@@ -222,27 +224,40 @@ fn the_saved_list_gains_new_sessions_without_a_full_scan() {
             .unwrap();
         String::from_utf8(output.stdout).unwrap()
     };
-    let write = |project: &str, id: &str, name: &str| {
-        let path = home.join(format!(".pi/agent/sessions/{project}/2026_{id}.jsonl"));
+    let write = |number: u64, name: &str, days_ago: u64| {
+        let id = format!("{number:08x}-446e-7029-9d46-254776d94b86");
+        let path = home.join(format!(".pi/agent/sessions/{}/2026_{id}.jsonl", number / 100));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, format!("{{\"type\":\"session\",\"id\":\"{id}\",\"cwd\":\"/tmp\"}}\n{{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"start\"}}}}\n{{\"type\":\"session_info\",\"name\":\"{name}\"}}\n")).unwrap();
+        let time = now - Duration::from_secs(days_ago * 86400);
+        File::open(&path).unwrap().set_times(FileTimes::new().set_modified(time)).unwrap();
         path.to_str().unwrap().to_string()
     };
-    let old = write("one", "01a10007-446e-7029-9d46-254776d94b86", "first");
-    assert!(asf(&["--refresh"]).contains("1 sessions"));
-    let new = write("two", "02b10007-446e-7029-9d46-254776d94b87", "second");
-    assert_eq!(asf(&["--paths"]), format!("{new}\n{old}\n"));
-    assert_eq!(asf(&["--paths", "second"]), format!("{new}\n"));
-    assert!(asf(&["-u", "02b10007"]).contains("02b10007-446e"));
-    assert_eq!(asf(&["missing"]), "nothing matched\n");
-    assert_eq!(asf(&["--stream-rows"]).lines().count(), 2);
-    // Speed check: a timing would pass on a small idle disk, so instead change an old session and
-    // require that searches do not notice. Noticing means they check every old file again.
-    write("one", "01a10007-446e-7029-9d46-254776d94b86", "renamed");
-    for args in [&["--paths", "first"][..], &["--stream-rows", "first"]] {
-        assert!(asf(args).contains(&old), "{args:?} reread an unchanged directory");
+    for number in 0..250 {
+        write(number, "filler", 10);
     }
-    assert_eq!(asf(&["renamed"]), "nothing matched\n");
-    assert_eq!(asf(&["--fresh", "--paths", "renamed"]), format!("{old}\n"));
+    let old = write(300, "old name", 30);
+    let resumed = write(400, "resumed", 5);
+    assert!(asf(&["--refresh"]).contains("252 sessions"));
+
+    let new = write(500, "new", 0);
+    write(400, "resumed and renamed", 1);
+    assert_eq!(asf(&["--paths", "--since", "2d"]), format!("{new}\n{resumed}\n"));
+    let picker = asf(&["--stream-rows", "--since", "2d"]);
+    assert!(picker.find(&new) < picker.find(&resumed), "picker is not newest first:\n{picker}");
+    assert_eq!(asf(&["--paths", "--until", "20d"]), format!("{old}\n"));
+    assert_eq!(asf(&["--paths", "resumed and renamed"]), format!("{resumed}\n"));
+    assert!(asf(&["-u", "000001f4"]).contains("000001f4-446e")); // the new session, by id
+
+    // a file hidden in a directory dated as unchanged shows that such directories are not listed
+    let hidden = write(600, "hidden", 30);
+    let directory = File::open(Path::new(&hidden).parent().unwrap()).unwrap();
+    directory.set_times(FileTimes::new().set_modified(now - Duration::from_secs(86400))).unwrap();
+    assert_eq!(asf(&["hidden"]), "nothing matched\n", "listed an unchanged directory");
+
+    write(300, "changed behind its back", 31);
+    assert_eq!(asf(&["--paths", "old name"]), format!("{old}\n"), "reread an old session");
+    assert_eq!(asf(&["--stream-rows", "old name"]).lines().count(), 1, "reread an old session");
+    assert_eq!(asf(&["--fresh", "--paths", "changed behind"]), format!("{old}\n"));
     std::fs::remove_dir_all(home).unwrap();
 }

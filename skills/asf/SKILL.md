@@ -8,10 +8,11 @@ description: Finds and reads past coding-agent sessions. Use when asked to searc
 ```sh
 asf 'session name' -n 1                      # find a session by name
 asf --cwd . --paths                          # list sessions recorded in this directory
+asf --since 24h                              # list sessions active in the last day
 asf --cwd . -c 'staging directory' --paths    # find sessions by transcript text
 ```
 
-Start with name search: it matches cached metadata. Add `-c` when the words are in the conversation. `--cwd` matches the exact recorded directory, not its subdirectories, and limits which transcripts `-c` scans. `-c` returns sessions, not individual messages, and includes assistant and tool text. Raise the default limit of 20 sessions with `-n`.
+Start with name search: it matches a saved list, refreshed in the background; `--fresh` scans everything now. Add `-c` when the words are in the conversation. `--cwd` matches the exact recorded directory, not its subdirectories, and limits which transcripts `-c` scans. `-c` returns sessions, not individual messages, and includes assistant and tool text. Raise the default limit of 20 sessions with `-n`.
 
 For Antigravity, `asf -a agy 'saved title'` searches the native title and opening prompt. Add `--sub` for child sessions. A default read shows chat only; `asf -r SESSION --tools` includes tool calls and results, and `--role tool` selects the results. A session with no visible chat can still have tool activity. <!-- Pi/OpenAI -->
 

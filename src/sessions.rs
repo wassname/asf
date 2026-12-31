@@ -935,6 +935,9 @@ fn new_sessions(
     }
 }
 
+/// How many of the newest saved sessions are checked for new activity or a new name.
+const RECHECKED: usize = 200;
+
 /// Newest matches first: the saved list, plus sessions made since. Returns when that list was
 /// made, or None after a full scan. `follow` keeps sending new sessions as they are found.
 pub fn quick_names(
@@ -962,6 +965,7 @@ pub fn quick_names(
 
     let known = rows.iter().map(|row| row.path.clone()).collect();
     let (sender, receiver) = mpsc::channel();
+    let recheck = sender.clone();
     let source = agent.map(str::to_owned);
     // not joined: a listing may finish first, and the process exit ends this
     std::thread::spawn(move || {
@@ -973,24 +977,46 @@ pub fn quick_names(
     let pattern = name_pattern(query, regex);
     rows.retain(|row| (sub || !row.sub) && agent.is_none_or(|agent| row.agent == agent));
     typed_names(&mut rows);
+    let recent: Vec<_> = rows
+        .iter()
+        .filter(|row| row.agent != "hermes")
+        .take(RECHECKED)
+        .map(|row| (row.agent.clone(), row.path.clone(), row.mtime))
+        .collect();
+    std::thread::spawn(move || {
+        let mut cache = MetadataIndex::load();
+        for (agent, path, saved) in recent {
+            let changed = if agent == "agy" { agy::modified(&path) } else { mtime(&path) };
+            if changed > 0.0 && (changed - saved).abs() > 1e-3 {
+                for row in finished(cache.refresh(Path::new(&path), &agent), changed) {
+                    if recheck.send(row).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
     let mut wanted = |row: &Row| name_matches(row, pattern.as_ref()) && keep(row);
     rows.retain(&mut wanted);
     let deadline = Instant::now() + saved::WAIT;
     while let Ok(row) = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        rows.retain(|old| old.path != row.path);
         if wanted(&row) {
             rows.push(row);
         }
     }
     rows.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
     let nothing_yet = rows.is_empty();
+    let mut shown = HashSet::new();
     for row in rows {
+        shown.insert(row.path.clone());
         if !send(row) {
             return Some(since);
         }
     }
     if follow || nothing_yet {
         for row in receiver {
-            if wanted(&row) && !send(row) {
+            if wanted(&row) && shown.insert(row.path.clone()) && !send(row) {
                 break;
             }
         }

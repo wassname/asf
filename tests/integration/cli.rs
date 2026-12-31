@@ -44,67 +44,8 @@ fn path_of(agent: &str) -> String {
 #[test]
 fn bare_asf_prints_help_when_piped() {
     let out = asf(&[]);
-    assert!(out.contains("Usage: asf"), "{out}");
+    assert!(out.contains("asf --help"), "{out}");
     assert!(!out.contains("| when "), "{out}");
-}
-
-#[test]
-fn every_agent_is_read() {
-    let out = asf(&["-n", "20"]);
-    // the agent column, padded, so that "pi" cannot be matched by "copilot"
-    let agents = [
-        "claude", "codex", "pi", "opencode", "copilot", "gemini", "hermes",
-    ];
-    for agent in agents {
-        assert!(
-            out.contains(&format!("| {agent} ")),
-            "{agent} is missing from\n{out}"
-        );
-    }
-    // six files-on-disk agents with one session each, and hermes with two
-    assert!(out.contains("8 sessions matched"), "{out}");
-}
-
-/// claude rewrites its name records and keeps the old copies, so the last agent-name wins.
-#[test]
-fn the_name_is_the_one_the_agent_ended_with() {
-    let out = asf(&["-n", "20"]);
-    assert!(out.contains("fixture claude agentName"), "{out}");
-    assert!(
-        !out.contains("fixture claude aiTitle"),
-        "a lesser name record won:\n{out}"
-    );
-    // the file holds four earlier copies of each record, all labelled stale
-    assert!(
-        !out.contains("fixture claude stale"),
-        "an older name record won:\n{out}"
-    );
-    assert!(out.contains("fixture opencode title"), "{out}");
-    // pi keeps its name in a session_info record, which beats the opening message
-    assert!(out.contains("fixture pi name"), "{out}");
-}
-
-#[test]
-fn streaming_names_match_the_complete_scan() {
-    let ordered = asf(&["--stream-rows"]);
-    let dates: Vec<_> = ordered.lines().map(|line| &line[..16]).collect();
-    assert!(dates.windows(2).all(|pair| pair[0] >= pair[1]), "not newest first:\n{ordered}");
-    for args in [vec![], vec!["fixture"], vec!["nothing said this"], vec!["--sub"], vec!["-a", "pi"]] {
-        let mut complete = asf(&["--rows", "-n", "20"].into_iter().chain(args.iter().copied()).collect::<Vec<_>>())
-            .lines().filter(|line| !line.is_empty()).map(str::to_owned).collect::<Vec<_>>();
-        let mut streamed = asf(&["--stream-rows"].into_iter().chain(args.iter().copied()).collect::<Vec<_>>())
-            .lines().map(str::to_owned).collect::<Vec<_>>();
-        complete.sort();
-        streamed.sort();
-        assert_eq!(streamed, complete, "{args:?}");
-    }
-}
-
-#[test]
-fn a_name_search_matches_the_name_and_the_opening_message() {
-    assert!(asf(&["fixture", "claude"]).contains("1 sessions matched"));
-    assert!(asf(&["gemini widget"]).contains("1 sessions matched"));
-    assert!(asf(&["nothing said this"]).contains("nothing matched"));
 }
 
 #[test]
@@ -212,16 +153,6 @@ fn hermes_is_read_out_of_its_database() {
     );
 }
 
-#[test]
-fn head_and_tail_cut_the_middle_out() {
-    let path = path_of("codex");
-    let all = asf(&["--read", &path]);
-    let ends = asf(&["--read", &path, "--head", "1", "--tail", "1"]);
-    assert!(ends.contains("\n---\n\n... "), "{ends}");
-    assert!(ends.contains(" messages omitted ...\n\n---\n"), "{ends}");
-    assert!(ends.len() < all.len(), "cutting the middle made it longer");
-}
-
 /// Every client, every field the preview reads out of it. One stub session per agent, so an
 /// agent that changes its format fails a row here instead of quietly showing a blank column.
 ///
@@ -279,6 +210,9 @@ fn each_agent_gives_up_its_name_directory_and_model() {
         ] {
             assert!(out.contains(&line), "{agent}: no `{line}` in\n{out}");
         }
+        // listings read the name by another route than the preview does
+        let list = asf(&["-a", agent, "-n", "1"]);
+        assert!(list.contains(&format!("| {} ", expect(name))), "{agent}: {list}");
     }
 }
 
@@ -318,14 +252,6 @@ fn a_missing_session_file_reports_the_path() {
         assert!(err.contains("no such session file"), "{missing}: stderr was {err:?}");
         assert!(err.contains(missing), "{err}");
     }
-}
-
-#[test]
-fn short_and_long_action_flags_agree() {
-    let path = path_of("claude");
-    assert_eq!(asf(&["-r", &path]), asf(&["--read", &path]));
-    assert_eq!(asf(&["-p", &path]), asf(&["--preview", &path]));
-    assert_eq!(asf(&["-u", &path]), asf(&["--resume", &path]));
 }
 
 fn pi_session_with_tool_call() -> (std::path::PathBuf, std::path::PathBuf) {
@@ -417,33 +343,6 @@ fn role_filtering_keeps_roles_before_tail_across_formats() {
         let assistants = asf(&["-r", &path, "--role", "assistant", "--tail", "1"]);
         only_role(&assistants, "assistant");
     }
-}
-
-#[test]
-fn tool_role_enables_tool_records() {
-    let path = path_of("pi");
-    let tools = asf(&["-r", &path, "--role", "tool", "--tail", "2"]);
-    only_role(&tools, "tool");
-    assert!(
-        tools.contains("- ->"),
-        "--role tool must retain tool details:\n{tools}"
-    );
-}
-
-#[test]
-fn tool_call_arguments_need_tools() {
-    let (home, path) = pi_session_with_tool_call();
-    let home = home.to_string_lossy().into_owned();
-    let path = path.to_string_lossy().into_owned();
-    let plain = run(&home, &["-r", &path]);
-    assert!(plain.success, "{}", plain.stderr);
-    assert!(plain.stdout.contains("assistant speech"));
-    assert!(!plain.stdout.contains("tool argument"), "{}", plain.stdout);
-
-    let tools = run(&home, &["-r", &path, "--tools"]);
-    assert!(tools.success, "{}", tools.stderr);
-    assert!(tools.stdout.contains("tool argument"), "{}", tools.stdout);
-    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]

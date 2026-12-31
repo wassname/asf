@@ -7,12 +7,19 @@ Codex, Pi, OpenCode, Gemini, Copilot, Hermes, and Antigravity.
 
 Run `asf` in a terminal to pick a session. Type to search by name, `Ctrl-Q` to search inside
 sessions, and `Enter` to print the command that reopens the selected session.
-Press `?` for picker keys or run `asf --help` for command-line options. Piped or run by an
-agent, bare `asf` prints that help; `asf -n 20` lists the newest sessions.
+Press `?` for picker keys. Piped or run by an agent, bare `asf` prints common commands
+instead. `asf --help` lists every option.
+
+```sh
+asf -n 20            # the newest sessions
+asf --since 24h      # sessions active in the last day; also 7d or 2026-12-25
+asf --cwd .          # sessions from this directory
+```
 
 Name search is quick because it reads a saved list of sessions, adds any made since, and
-refreshes the list in the background. A rename or new activity in an old session can take one
-more search to appear. `asf --fresh` scans everything now. The first run has to scan.
+refreshes the list in the background. It also checks the 200 newest sessions for new activity;
+a change to an older one can take one more search to appear. `asf --fresh` scans everything
+now. The first run has to scan.
 
 ## For agents
 
