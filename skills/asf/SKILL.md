@@ -1,6 +1,6 @@
 ---
 name: asf
-description: Finds and reads past coding-agent sessions. Use when asked to search sessions in a working directory, recover earlier user messages, or inspect a session by name, topic, ID, or transcript path.
+description: "Finds and reads past coding-agent sessions: Claude Code, Codex, Pi, OpenCode, Gemini, Antigravity, Copilot, Hermes. Use to search sessions by name, topic, date or directory, recover earlier user messages, read a session by ID or path, or continue another agent's work. Triggers: 'what did I ask before compaction?', 'show my earlier messages', 'find the agent working on X', 'resume the one about X', 'pick up where we left off'."
 ---
 
 # ASF
@@ -24,6 +24,16 @@ asf -r SESSION --around 42                   # use the path and record number fr
 asf -r SESSION --role user --tail 20          # recover recent user-role messages
 ```
 
-A user-role message can include automation or quoted text. Read the surrounding messages before attributing it to the user.
+The last command also returns messages from before a compaction. In Pi, your own session is `"$PI_INTERCOM_SESSION_ID"`. A user-role message can include automation or quoted text. Read the surrounding messages before attributing it to the user.
 
-<!-- PI/OpenAI: public ASF skill. -->
+## Continue another session's work
+
+"Resume the one about X" usually means: carry on that work here, even if another agent started it.
+
+1. Find it by name, then with `-c`. If several match, show the user the list and ask.
+2. Read the end: `asf -r SESSION --tail 40`. For a long session, have a subagent return a brief: goal, state, decisions already made, files and commands, next steps, and the last few messages verbatim.
+3. Check the brief before trusting it. Files may have moved, or never existed.
+
+To reopen the original instead, `asf -u SESSION` prints the command for the user to run.
+
+<!-- PI/OpenAI: public ASF skill. PI/Claude: triggers and continuing a session. -->
