@@ -236,8 +236,13 @@ fn the_saved_list_gains_new_sessions_without_a_full_scan() {
     assert!(asf(&["-u", "02b10007"]).contains("02b10007-446e"));
     assert_eq!(asf(&["missing"]), "nothing matched\n");
     assert_eq!(asf(&["--stream-rows"]).lines().count(), 2);
-    // an existing session's new name waits for the refresh, unless --fresh
+    // Speed check: a timing would pass on a small idle disk, so instead change an old session and
+    // require that searches do not notice. Noticing means they check every old file again.
     write("one", "01a10007-446e-7029-9d46-254776d94b86", "renamed");
+    for args in [&["--paths", "first"][..], &["--stream-rows", "first"]] {
+        assert!(asf(args).contains(&old), "{args:?} reread an unchanged directory");
+    }
+    assert_eq!(asf(&["renamed"]), "nothing matched\n");
     assert_eq!(asf(&["--fresh", "--paths", "renamed"]), format!("{old}\n"));
     std::fs::remove_dir_all(home).unwrap();
 }
