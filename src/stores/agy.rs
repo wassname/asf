@@ -19,28 +19,19 @@ pub fn id(path: &Path) -> Option<&str> {
 
 /// Map `<root>/brain/<uuid>/.system_generated/logs/transcript[_full].jsonl` to `<root>/conversations/<uuid>.db`.
 pub fn db_for_brain_log(path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?.to_str()?;
-    if name != "transcript.jsonl" && name != "transcript_full.jsonl" {
+    if !path.ends_with(".system_generated/logs/transcript.jsonl")
+        && !path.ends_with(".system_generated/logs/transcript_full.jsonl")
+    {
         return None;
     }
-    let logs = path.parent()?;
-    if logs.file_name()?.to_str()? != "logs" {
-        return None;
-    }
-    let sys = logs.parent()?;
-    if sys.file_name()?.to_str()? != ".system_generated" {
-        return None;
-    }
-    let conv = sys.parent()?;
-    let uuid = conv.file_name()?.to_str()?;
-    if uuid.len() != 36 || !UUID.is_match(uuid) {
-        return None;
-    }
+    let conv = path.ancestors().nth(3)?;
     let brain = conv.parent()?;
-    if brain.file_name()?.to_str()? != "brain" {
+    if !brain.ends_with("brain") {
         return None;
     }
-    let db = brain.parent()?.join("conversations").join(format!("{uuid}.db"));
+    let uuid = conv.file_name()?.to_str()?;
+    let db = brain.parent()?.join(format!("conversations/{uuid}.db"));
+    id(&db)?;
     db.is_file().then_some(db)
 }
 
@@ -285,10 +276,10 @@ impl Record {
         let mut text;
         let record_id;
         if role == "tool" {
-            let output = Proto::parse(turn.last_bytes(2).unwrap_or_default())?;
+            let output = turn.child(2)?;
             text = output.text(1).to_owned();
             if text.trim().is_empty() {
-                let display = Proto::parse(output.last_bytes(3).unwrap_or_default())?;
+                let display = output.child(3)?;
                 text = format!(
                     "[tool step without text output] {} {}",
                     display.text(5),
@@ -297,14 +288,10 @@ impl Record {
             }
             record_id = None;
         } else if role == "user" {
-            let input = [2, 1]
-                .into_iter()
-                .map(|key| turn.text(key))
-                .find(|text| !text.trim().is_empty());
-            let Some(input) = input.filter(|text| !is_junk(text)) else {
+            text = turn.user_input()?;
+            if is_junk(&text) {
                 return Ok(None);
-            };
-            text = input.to_owned();
+            }
             record_id = None;
         } else {
             text = turn.text(1).to_owned();
@@ -409,6 +396,30 @@ impl<'a> Proto<'a> {
     fn last_bytes(&self, key: u64) -> Option<&'a [u8]> {
         self.bytes(key).next_back()
     }
+    fn child(&self, key: u64) -> Result<Self, &'static str> {
+        Self::parse(self.last_bytes(key).unwrap_or_default())
+    }
+
+    fn user_input(&self) -> Result<String, &'static str> {
+        for input in [self.text(2), self.text(1)] {
+            if !input.trim().is_empty() {
+                return Ok(input.to_owned());
+            }
+        }
+        // Compaction drops the rendered input but keeps ordered text and slash-command parts.
+        let mut text = String::new();
+        for bytes in self.bytes(3) {
+            let part = Self::parse(bytes)?;
+            let command = part.child(2)?.child(27)?.child(1)?.text(1);
+            if !command.is_empty() {
+                text.push('/');
+                text.push_str(command);
+            }
+            text.push_str(part.text(1));
+        }
+        Ok(text)
+    }
+
     fn text(&self, key: u64) -> &'a str {
         self.last_bytes(key)
             .and_then(|s| std::str::from_utf8(s).ok())
