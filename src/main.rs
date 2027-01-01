@@ -58,6 +58,7 @@ Find a session:
 Read one, by name, id, id prefix or transcript path:
   asf -r lucid --tail 40     the newest match as markdown, last 40 messages
   asf -r 019ffeb2 --role user    user messages only, including those before compaction
+  asf -r 019ffeb2 --after 42     only messages numbered after #42 (cursor for follow-ups)
   asf -p lucid               one-screen preview
   asf -u lucid               the command that reopens it
 
@@ -89,7 +90,8 @@ Read your current Pi transcript when you need exact earlier wording, decisions, 
 `asf -r \"$PI_INTERCOM_SESSION_ID\" --tail 40`.
 
 -r/--read exports the session as Markdown with headings like `## user #42`.
-`asf -r SESSION --around 42` reads that message and its neighbors. --tools
+`asf -r SESSION --around 42` reads that message and its neighbors, and `--after 42` reads only
+messages after #42 (exiting 0 with no output when nothing new arrived). --tools
 and --think put the tool calls and the reasoning back, a line each; --head and --tail cut it.
 --role user, assistant, or tool filters records before --head and --tail. --role tool enables
 --tools: it selects tool records, while --tools also retains tool details in user and assistant
@@ -185,8 +187,11 @@ struct Args {
     /// with --read or --preview, the record on that line
     #[arg(long, default_value_t = 0)]
     line: u64,
+    /// with --read, only messages numbered strictly after N (the #N in headings)
+    #[arg(long, value_name = "N", requires = "read", conflicts_with_all = ["line", "around"])]
+    after: Option<u64>,
     /// show message N and the visible message before and after it
-    #[arg(long, value_name = "N", requires = "read", conflicts_with_all = ["role", "since", "until", "head", "tail", "line", "jsonl"], value_parser = clap::value_parser!(u64).range(1..))]
+    #[arg(long, value_name = "N", requires = "read", conflicts_with_all = ["role", "since", "until", "head", "tail", "line", "after", "jsonl"], value_parser = clap::value_parser!(u64).range(1..))]
     around: Option<u64>,
 }
 
@@ -456,6 +461,7 @@ fn one(args: &Args, path: &str) -> ! {
                 head: args.head,
                 tail: args.tail,
                 at,
+                after: args.after,
                 around: args.around,
                 show,
                 role: args.role.map(Role::as_str),
@@ -477,8 +483,12 @@ fn one(args: &Args, path: &str) -> ! {
         sessions::resume_for_path(path)
     };
     if out.trim().is_empty() {
+        let filtered = args.role.is_some()
+            || args.since.is_some()
+            || args.until.is_some()
+            || args.after.is_some();
         if args.read.is_some() && sessions::agent_of(path) == "agy" {
-            if args.role.is_none() && args.since.is_none() && args.until.is_none() && at == 0 {
+            if !filtered && at == 0 {
                 match agy::has_steps(path) {
                     Ok(false) => eprintln!("asf: empty Agy conversation (no saved steps): {path}"),
                     Ok(true) if !args.tools => eprintln!("asf: no visible chat; use --tools to include Agy activity: {path}"),
@@ -488,7 +498,7 @@ fn one(args: &Args, path: &str) -> ! {
             }
             std::process::exit(0);
         }
-        if args.jsonl {
+        if args.jsonl || (args.read.is_some() && filtered) {
             std::process::exit(0);
         }
         eprintln!("asf: no session records in {path}");

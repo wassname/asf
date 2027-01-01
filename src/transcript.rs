@@ -309,6 +309,7 @@ pub struct ReadOptions<'a> {
     pub head: usize,
     pub tail: usize,
     pub at: u64,
+    pub after: Option<u64>,
     pub around: Option<u64>,
     pub show: Show,
     pub role: Option<&'a str>,
@@ -338,6 +339,7 @@ pub fn read(path: &str, options: ReadOptions<'_>) -> Result<String, String> {
     let dated = options.since.is_some() || options.until.is_some();
     let messages: Vec<Message> = messages(path, options.at, options.show)?
         .into_iter()
+        .filter(|message| options.after.is_none_or(|after| message.number() > after))
         .filter(|message| {
             if !dated {
                 return true;

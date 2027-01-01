@@ -1,7 +1,7 @@
 //! Native Antigravity SQLite conversations, decoded read-only. -- PI/OpenAI
 
 use super::query;
-use crate::record::{Show, UUID, clean, is_junk, window};
+use crate::record::{Show, UUID, clean, format_tool_args_str, is_junk, window};
 use crate::sessions::{Row, home, mtime};
 use crate::transcript::{Message, Source};
 use jiff::Timestamp;
@@ -167,14 +167,20 @@ pub fn session_metadata(path: &str) -> Result<Row, String> {
 }
 
 pub fn session(path: &str) -> Result<Row, String> {
-    collect(path, 0, Show::default(), true).map(|(row, _)| row)
+    collect(path, 0, Show::default(), true, false).map(|(row, _)| row)
 }
 
 pub fn conversation(path: &str, at: u64, show: Show) -> Result<(Row, Vec<Message>), String> {
-    collect(path, at, show, false)
+    collect(path, at, show, false, false)
 }
 
-fn collect(path: &str, at: u64, show: Show, opening: bool) -> Result<(Row, Vec<Message>), String> {
+fn collect(
+    path: &str,
+    at: u64,
+    show: Show,
+    opening: bool,
+    full_tools: bool,
+) -> Result<(Row, Vec<Message>), String> {
     let kinds = if show.tools { "(14,15,132)" } else { "(14,15)" };
     let filter = if opening {
         "step_type = 14".into()
@@ -187,7 +193,7 @@ fn collect(path: &str, at: u64, show: Show, opening: bool) -> Result<(Row, Vec<M
     let mut messages = Vec::new();
     for record in records {
         let message = record
-            .message(&row, show)
+            .message(&row, show, full_tools)
             .map_err(|err| format!("{path}: step {}: {err}", record.idx))?;
         let Some(message) = message else { continue };
         if message.role == "user" && row.opening.is_empty() {
@@ -219,13 +225,15 @@ pub fn search_content(
             {
                 return None;
             }
-            let (mut row, messages) = match conversation(
+            let (mut row, messages) = match collect(
                 path,
                 0,
                 Show {
                     tools: true,
                     think: true,
                 },
+                false,
+                true,
             ) {
                 Ok(result) => result,
                 Err(error) => {
@@ -263,7 +271,7 @@ impl Record {
     }
 
     // SQLite format 0 and field numbers: agy-reader internal/completeness/sqlite.go and the 1.3.6 schema snapshot.
-    fn message(&self, session: &Row, show: Show) -> Result<Option<Message>, String> {
+    fn message(&self, session: &Row, show: Show, full_tools: bool) -> Result<Option<Message>, String> {
         let bytes = self.decode()?;
         let step = Proto::parse(&bytes)?;
         let (key, role) = match self.kind {
@@ -305,7 +313,12 @@ impl Record {
             if show.tools {
                 for call in turn.bytes(7) {
                     let call = Proto::parse(call)?;
-                    text.push_str(&format!("\n- `{}` {}", call.text(2), call.text(3)));
+                    let args = if full_tools {
+                        call.text(3).to_owned()
+                    } else {
+                        clean(&format_tool_args_str(call.text(3)), 200)
+                    };
+                    text.push_str(&format!("\n- `{}` {args}", call.text(2)));
                 }
             }
         }

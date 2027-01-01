@@ -597,6 +597,9 @@ fn invalid_or_reversed_dates_fail_before_search_and_read_flags_require_read() {
         vec!["-r", "--since", "99999999999999999999999h"],
         vec!["-r", "--since", "2026-10-25", "--until", "2026-10-24"],
         vec!["--jsonl"],
+        vec!["--after", "1"],
+        vec!["-r", "x", "--after", "1", "--around", "2"],
+        vec!["-r", "x", "--after", "1", "--line", "2"],
     ] {
         let output = home.run(&args);
         assert_eq!(
@@ -625,4 +628,115 @@ fn each_message_stays_its_own_record() {
     assert!(rows.iter().all(|row| row["role"] == "user"));
     // markdown shows a message resent straight away once
     assert_eq!(stdout(&home.run(&read)).matches("## user").count(), 2);
+}
+
+#[test]
+fn after_cursor_reads_only_newer_records_and_exits_zero_when_empty() {
+    let home = Home::new();
+    let path = home.pi(
+        "cursor",
+        ID,
+        "/tmp/project",
+        &[
+            user("a", Some("2026-10-24T00:00:00Z"), "first ask"),
+            json!({"type":"message", "timestamp":"2026-10-24T00:01:00Z", "message":{"role":"assistant", "content":"first reply"}}),
+            user("b", Some("2026-10-24T00:02:00Z"), "second ask"),
+            json!({"type":"message", "timestamp":"2026-10-24T00:03:00Z", "message":{"role":"assistant", "content":"second reply"}}),
+        ],
+    );
+    let path = path.to_str().unwrap();
+    let all = records(&home.run(&["-r", path, "--after", "0", "--jsonl"]));
+    assert_eq!(all.len(), 4);
+    let rest = stdout(&home.run(&["-r", path, "--after", "3"]));
+    assert!(!rest.contains("first ask") && !rest.contains("first reply"), "{rest}");
+    assert!(rest.contains("## user #4\nsecond ask"), "{rest}");
+    assert!(rest.contains("## assistant #5\nsecond reply"), "{rest}");
+    let rest_user = records(&home.run(&["-r", path, "--after", "3", "--role", "user", "--jsonl"]));
+    assert_eq!(rest_user.len(), 1);
+    assert_eq!(rest_user[0]["text"], "second ask");
+    // Caught up to the latest cursor: exit 0 with empty stdout in both Markdown and JSONL modes.
+    for args in [
+        vec!["-r", path, "--after", "5"],
+        vec!["-r", path, "--after", "5", "--jsonl"],
+        vec!["-r", path, "--since", "2027-01-01T00:00:00Z"],
+    ] {
+        let empty = home.run(&args);
+        assert!(empty.status.success(), "{args:?}: {}", String::from_utf8_lossy(&empty.stderr));
+        assert!(empty.stdout.is_empty(), "{args:?}: {}", String::from_utf8_lossy(&empty.stdout));
+    }
+
+    // Antigravity SQLite step numbers work with --after too.
+    let agy_path = home.0.join(format!(".gemini/antigravity-cli/conversations/{ID}.db"));
+    fs::create_dir_all(agy_path.parent().unwrap()).unwrap();
+    stdout(
+        &Command::new("sqlite3")
+            .args(["-init", "/dev/null"])
+            .arg(&agy_path)
+            .arg(format!("\n{}", include_str!("../fixtures/agy.sql")))
+            .output()
+            .unwrap(),
+    );
+    let agy_rest = stdout(&home.run(&["-r", agy_path.to_str().unwrap(), "--after", "1", "--tools"]));
+    assert!(!agy_rest.contains("## user #1"), "{agy_rest}");
+    assert!(agy_rest.contains("## tool #2"), "{agy_rest}");
+    assert!(agy_rest.contains("## assistant #3"), "{agy_rest}");
+}
+
+#[test]
+fn tool_summaries_keep_paths_and_commands_before_truncation() {
+    let home = Home::new();
+    let filler = "x".repeat(500);
+    let pi_path = home.pi(
+        "tools",
+        ID,
+        "/tmp/project",
+        &[json!({
+            "type": "message",
+            "timestamp": "2026-10-24T00:00:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "toolCall", "name": "write", "arguments": {"content": filler, "path": "/repo/src/main.rs"}},
+                    {"type": "toolCall", "name": "edit", "arguments": {"edits": [{"newText": filler}], "path": "/repo/src/lib.rs"}},
+                ]
+            }
+        })],
+    );
+    let pi_out = stdout(&home.run(&["-r", pi_path.to_str().unwrap(), "--tools"]));
+    assert!(pi_out.contains(r#"- `write` {"path":"/repo/src/main.rs""#), "{pi_out}");
+    assert!(pi_out.contains(r#"- `edit` {"path":"/repo/src/lib.rs""#), "{pi_out}");
+
+    let claude_path = home.write(
+        &format!(".claude/projects/-tmp-project/{ID}.jsonl"),
+        &[json!({
+            "type": "assistant",
+            "timestamp": "2026-10-24T00:00:00Z",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "name": "Write", "input": {"content": filler, "file_path": "/repo/docs/guide.md"}}
+                ]
+            }
+        })],
+    );
+    let claude_out = stdout(&home.run(&["-r", claude_path.to_str().unwrap(), "--tools"]));
+    assert!(
+        claude_out.contains(r#"- `Write` {"file_path":"/repo/docs/guide.md""#),
+        "{claude_out}"
+    );
+
+    let codex_args = json!({"body": filler, "cmd": "cargo test --locked"}).to_string();
+    let codex_path = home.write(
+        &format!(".codex/sessions/2026/10/24/rollout-2026-10-24T00-00-00-{ID}.jsonl"),
+        &[
+            json!({"timestamp":"2026-10-24T00:00:00Z", "type":"response_item", "payload":{"type":"additional_tools", "tools":[{"name":"exec"}]}}),
+            json!({"timestamp":"2026-10-24T00:00:01Z", "type":"response_item", "payload":{"type":"function_call", "name":"exec_command", "arguments": codex_args}}),
+        ],
+    );
+    let codex_out = stdout(&home.run(&["-r", codex_path.to_str().unwrap(), "--tools"]));
+    assert!(
+        codex_out.contains(r#"- `exec_command` {"cmd":"cargo test --locked""#),
+        "{codex_out}"
+    );
+    assert!(!codex_out.contains("- `tool`"), "{codex_out}");
 }

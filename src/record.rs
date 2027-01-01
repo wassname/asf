@@ -122,6 +122,67 @@ pub struct Show {
     pub think: bool,
 }
 
+/// Keys that identify what a tool call acted on, placed first so truncation keeps them.
+const TOOL_LEAD_KEYS: [&str; 12] = [
+    "path",
+    "Path",
+    "file_path",
+    "filePath",
+    "notebook_path",
+    "target_file",
+    "command",
+    "CommandLine",
+    "cmd",
+    "pattern",
+    "query",
+    "url",
+];
+
+fn format_tool_value(value: &Value) -> String {
+    match value {
+        Value::Object(map) => {
+            let mut out = String::from("{");
+            let mut first = true;
+            let mut push = |key: &str, val: &Value| {
+                if !first {
+                    out.push(',');
+                }
+                first = false;
+                out.push_str(&serde_json::to_string(key).unwrap());
+                out.push(':');
+                out.push_str(&format_tool_value(val));
+            };
+            for key in TOOL_LEAD_KEYS {
+                if let Some(val) = map.get(key) {
+                    push(key, val);
+                }
+            }
+            for (key, val) in map {
+                if !TOOL_LEAD_KEYS.contains(&key.as_str()) {
+                    push(key, val);
+                }
+            }
+            out.push('}');
+            out
+        }
+        Value::String(text) => {
+            if let Ok(parsed @ Value::Object(_)) = serde_json::from_str::<Value>(text) {
+                format_tool_value(&parsed)
+            } else {
+                serde_json::to_string(text).unwrap()
+            }
+        }
+        _ => value.to_string(),
+    }
+}
+
+pub fn format_tool_args_str(raw: &str) -> String {
+    match serde_json::from_str::<Value>(raw) {
+        Ok(value @ Value::Object(_)) => format_tool_value(&value),
+        _ => raw.to_string(),
+    }
+}
+
 /// The tool calls and the reasoning of one record, a line each.
 pub fn extras(entry: &Value, show: Show) -> Vec<String> {
     let mut found = Vec::new();
@@ -146,16 +207,18 @@ pub fn extras(entry: &Value, show: Show) -> Vec<String> {
                     .any(|e| kind.ends_with(e));
                 if show.tools && tool && !done {
                     // opencode keeps the args under state, everyone else names them
-                    let name = ["name", "tool", "toolName", "tool_name"]
+                    let named = ["name", "tool", "toolName", "tool_name"]
                         .iter()
-                        .find_map(|key| map.get(*key).and_then(Value::as_str))
-                        .unwrap_or("tool");
+                        .find_map(|key| map.get(*key).and_then(Value::as_str));
                     let args = ["input", "arguments", "args", "parameters", "state", "data"]
                         .iter()
                         .find_map(|key| map.get(*key))
-                        .map(Value::to_string)
+                        .map(format_tool_value)
                         .unwrap_or_default();
-                    found.push(format!("- `{name}` {}", clean(&args, 200)));
+                    if named.is_some() || !args.is_empty() {
+                        let name = named.unwrap_or("tool");
+                        found.push(format!("- `{name}` {}", clean(&args, 200)));
+                    }
                 } else if show.tools && tool {
                     let out = ["content", "output", "result", "data"]
                         .iter()
